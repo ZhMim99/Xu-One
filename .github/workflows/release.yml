@@ -1,0 +1,104 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache: true
+      - name: vet
+        run: go vet ./...
+      - name: unit tests (no root required)
+        run: go test ./internal/faketcp -run 'TestIPv4HeaderChecksumKnownVector|TestTCPChecksumVerifies|TestTCPSegmentRoundTrip|TestParseSegmentRejectsBadInput|TestSeqAfter' -count=1 && go test ./internal/tunnel -run 'TestBundleRoundTrip|TestRequestRoundTrip|TestTLSMutualPinning' -count=1
+      - name: build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          mkdir -p dist
+          for c in xuone-server xuone-keygen xuone-client; do
+            go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "dist/${c}-linux-${{ matrix.goarch }}" "./cmd/${c}"
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.goarch }}
+          path: dist/*
+
+  windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache: true
+      - name: build xuone-client.exe
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          mkdir -p dist/pkg
+          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o dist/pkg/xuone-client.exe ./cmd/xuone-client
+      - name: fetch WinDivert 2.2.2 (LGPLv3, redistributed unmodified)
+        run: |
+          set -eu
+          curl -fsSL --retry 3 -o /tmp/windivert.zip https://www.reqrypt.org/download/WinDivert-2.2.2-A.zip
+          unzip -q /tmp/windivert.zip -d /tmp/windivert
+          cp /tmp/windivert/WinDivert-2.2.2-A/x64/WinDivert.dll dist/pkg/
+          cp /tmp/windivert/WinDivert-2.2.2-A/x64/WinDivert64.sys dist/pkg/
+          cp /tmp/windivert/WinDivert-2.2.2-A/LICENSE dist/pkg/LICENSE-WinDivert.txt
+      - name: package
+        run: |
+          set -eu
+          cp LICENSE dist/pkg/LICENSE
+          cp scripts/xuone-clash.yaml dist/pkg/xu-one-clash.yaml
+          cp scripts/README-client.txt dist/pkg/README-client.txt
+          cp scripts/install-client.ps1 dist/pkg/install-client.ps1
+          (cd dist/pkg && zip -q -r ../XuOne-client-windows-amd64.zip .)
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64
+          path: dist/XuOne-client-windows-amd64.zip
+
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: collect assets
+        run: |
+          set -eu
+          mkdir -p release
+          find artifacts -type f -exec cp {} release/ \;
+          ls -l release
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release/*
+          fail_on_unmatched_files: true

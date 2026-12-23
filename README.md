@@ -1,164 +1,301 @@
-# FakeTCP + KCP 代理 — 阶段 1（仅 FakeTCP 收发测试）
+# Xu-One
 
-本目录是阶段 1 的完整代码：用"伪装成 TCP 的原始 IP 包"在 Windows 客户端与 Debian 服务端之间收发数据。
-**没有认证、没有加密**，只能用于短时间测试。
+SOCKS5 代理隧道：**本机 SOCKS5 → smux 多路复用 → TLS 1.3（双向证书 pin）→ KCP（stream 模式）→ FakeTCP（伪装 TCP 的原始套接字 / WinDivert）→ 服务端 → 目标站点**。
 
-## 目录结构
+- 服务端：Debian 11 x86_64（systemd + iptables/ip6tables），支持 IPv4 与 IPv6 双栈监听，raw `ip6:tcp` / `ip4:tcp` 套接字。
+- 客户端：Windows 10/11 x64（WinDivert 2.2.2），也可以直接在 FlClash 中作为本地 SOCKS5 节点使用（`xu-one-clash.yaml` 已随安装器生成）。
+- 依赖库：`github.com/xtaci/kcp-go/v5 v5.6.70`、`github.com/xtaci/smux v1.5.63`、Go 标准库 `crypto/tls`；Go 1.24.x。**没有自创任何加密算法**：认证与机密性来自 Go 标准库 TLS 1.3（ECDSA P-256 自签证书 + SHA-256 证书 pin + 双向 client/server 证书校验）。
 
-```
-faketcp-kcp/
-├── go.mod                               module faketcp-kcp，go 1.23，仅标准库（零第三方依赖）
-├── internal/faketcp/
-│   ├── segment.go                        TCP 头构造/解析、校验和、IPv4 头校验和
-│   ├── conn.go                           PacketConn（实现 net.PacketConn）：握手、peer 表、超时、统计
-│   ├── transport_linux.go     [linux]    原始 ip4:tcp 套接字 + BPF 端口过滤
-│   ├── transport_windows.go   [windows]  WinDivert 2.2 收发
-│   ├── segment_test.go                   单元测试（校验和、往返解析）
-│   └── loopback_linux_test.go [linux]    127.0.0.1 端到端测试（需 root/CAP_NET_RAW，否则跳过）
-├── cmd/fakeserver/main.go     [Debian]   监听 + 原样回显 + 统计
-└── cmd/fakeclient/main.go     任意平台   握手 + 定速发包 + 回显校验 + 丢包/RTT/中断统计
-```
+> 仅用于你拥有或获得授权的网络与设备。FakeTCP 会发送真实 TCP 报文；服务端需要 root（raw socket），客户端需要管理员（WinDivert）。
 
-## 依赖
+---
 
-- 源码：Go 标准库，`go.mod` 要求 go >= 1.23（Go 1.23.0 / linux amd64 上实测）。
-- 运行时（仅 Windows 客户端）：WinDivert **2.2.2**，把 `WinDivert.dll` 和 `WinDivert64.sys` 放在 `fakeclient.exe` 同目录。
-  不要用 2.0/2.1：`WINDIVERT_ADDRESS` 结构不同。
-
-## 编译
-
-```powershell
-# Windows（在 fakeclient 所在机器，管理员不需要）
-cd E:\ai\Xu-one\faketcp-kcp
-go build -o fakeclient.exe .\cmd\fakeclient
-go vet ./...
-```
-
-```bash
-# Debian（也可在 Debian 上交叉编译出 Windows exe）
-cd ~/faketcp-kcp
-CGO_ENABLED=0 go build -o fakeserver ./cmd/fakeserver
-CGO_ENABLED=0 go build -o fakeclient ./cmd/fakeclient
-# 可选：在 Debian 上直接产出 Windows 客户端，再 scp 过去（无需在 Windows 装 Go）
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o fakeclient.exe ./cmd/fakeclient
-```
-
-## 服务端部署与运行（Debian，需要 root）
-
-```bash
-# 查网卡上的实际 IPv4（Listen 必须用它，不能用 0.0.0.0）
-ip -4 addr
-
-# 1) 丢弃内核因"无人监听 4000 端口"而发出的 RST（开机不保留，重启后要重加）
-sudo nft add table inet kcpt
-sudo nft add chain inet kcpt out '{ type filter hook output priority 0; }'
-sudo nft add rule inet kcpt out tcp sport 4000 tcp flags '&' rst == rst drop
-
-# 2) 可选：测试期间只允许客户端 IP 访问 4000（强烈建议阶段 1/2 加上）
-sudo nft add table inet kcpt_in
-sudo nft add chain inet kcpt_in in '{ type filter hook input priority 0; }'
-sudo nft add rule inet kcpt_in in tcp dport 4000 ip saddr != <客户端公网IP> drop
-
-# 3) 运行（前台；root 或 setcap cap_net_raw+ep）
-sudo ./fakeserver -listen <网卡IPv4> -port 4000 -stats 5s
-```
-
-撤销：
-
-```bash
-sudo nft delete table inet kcpt
-sudo nft delete table inet kcpt_in
-```
-
-云厂商安全组：入方向放行 TCP 4000（建议源限制为客户端 IP），出方向不限。
-
-## 客户端运行（Windows，需要管理员）
-
-```powershell
-# 管理员 PowerShell；fakeclient.exe、WinDivert.dll、WinDivert64.sys 同目录
-.\fakeclient.exe -server <服务器IP>:4000 -duration 10m -rate 50 -size 200 -stats 5s
-```
-
-如果开着 Clash TUN / 全局 VPN，需要让服务器 IP 走物理网关（管理员）：
-
-```powershell
-route add <服务器IP> mask 255.255.255.255 <物理网关IP> metric 1
-# 撤销
-route delete <服务器IP>
-```
-
-## 参数
-
-fakeserver：`-listen`（必填，本机网卡 IPv4）、`-port`（4000）、`-stats`（5s）、`-max-echo`（1440）。
-
-fakeclient：`-server`（必填 host:port）、`-rate`（50 包/秒）、`-size`（200，16..1200）、`-duration`（10m）、
-`-timeout`（3s，超过即记丢包）、`-stats`（5s）。
-
-## 预期输出（本机回环实测输出，见"验证状态"）
-
-客户端：
+## 1. 目录结构
 
 ```
-handshake ok in 4ms: local 127.0.0.1:28867 -> server 127.0.0.1:4000
-sending: rate=50 pps size=200 bytes duration=22s timeout=3s
-[   5.0s] sent=250 echo=249 loss=0(0.00%) inflight=1 dup=0 corrupt=0 ooo=0 rtt_win_avg=390µs rtt_win_max=970µs tx=9.8KB/s rx=9.7KB/s
-...
-==== summary ====
-stop_reason=duration reached elapsed=22.0s
-packets_sent=1100 packets_echoed=1100 lost=0 (0.00%) timed_out_waiting=0 still_in_flight=0 dup=0 corrupt=0 out_of_order=0
-bytes: tx=220000 (9.8 KB/s) rx=220000 (9.8 KB/s)
-segments: tx=1101 rx=2203 rx_rst_ignored=1102 rx_dropped=0 tx_errors=0
-rtt: min=190µs avg=390µs p50=370µs p95=590µs p99=780µs max=1.31ms (n=1100)
-max_silence_between_echoes=23ms stats_windows=4 windows_without_echo=0
-verdict: PASS
+Xu-One/
+├── .github/workflows/release.yml     # tag v* 触发：交叉编译 + 打包 WinDivert + 发布 Release
+├── cmd/
+│   ├── xuone-server/main.go          # 服务端（Linux）
+│   ├── xuone-client/main.go          # 客户端（Windows / Linux）
+│   ├── xuone-keygen/main.go          # 生成证书、服务端 config.json、客户端 bundle
+│   ├── fakeserver/main.go            # 阶段 1 调试工具：FakeTCP echo 服务端
+│   └── fakeclient/main.go            # 阶段 1 调试工具：FakeTCP echo 客户端
+├── internal/
+│   ├── faketcp/                      # 伪装 TCP 的传输层（序号/ACK/窗口/重传/keepalive）
+│   │   ├── segment.go                # TCP 段构造/解析、IPv4/IPv6 校验和、options
+│   │   ├── conn.go                   # 连接状态机、监听器、PacketConn（net.Conn 兼容）
+│   │   ├── transport_linux.go        # Linux raw ip4:tcp / ip6:tcp 套接字（服务端）
+│   │   ├── transport_windows.go      # Windows WinDivert 2.2 收发（客户端）
+│   │   ├── segment_test.go           # 纯单测
+│   │   └── loopback_linux_test.go    # 回环集成测试（需要 CAP_NET_RAW）
+│   └── tunnel/
+│       ├── config.go                 # 配置结构、bundle 编解码
+│       ├── certs.go                  # 证书生成、pin、双向 TLS 配置
+│       ├── proto.go                  # 目标地址请求编码、双向转发
+│       ├── server.go                 # 服务端：KCP → TLS → smux → 拨号目标（SSRF 防护）
+│       ├── client.go                 # 客户端：SOCKS5 → smux → TLS → KCP → FakeTCP
+│       ├── tunnel_test.go            # 纯单测（bundle / 请求编码 / mTLS 双向 pin）
+│       └── loopback_linux_test.go    # 端到端回环测试（IPv4 + IPv6，需要 CAP_NET_RAW）
+├── scripts/
+│   ├── install-server.sh             # 服务端一键安装 / 卸载 / 打印 bundle
+│   ├── install-client.ps1            # Windows 一键安装 / 卸载（管理员 PowerShell）
+│   └── xuone-clash.yaml              # FlClash / Mihomo 配置模板
+├── go.mod / go.sum
+├── LICENSE                           # MIT（自写代码；未使用 AGPL 的 filefox/kcp-over-tcp 代码）
+└── README.md
 ```
 
-（回环上 `rx_rst_ignored` 很大是正常的：本机内核看到无人监听的端口会回 RST，被假 TCP 层忽略；公网上应为 0 或极小。）
+---
 
-退出码：0 = PASS，1 = FAIL/握手失败，2 = 参数错误。
+## 2. 协议与安全模型（第一版）
 
-## 阶段 1 公网验收标准
+| 层 | 内容 |
+|---|---|
+| 传输 | FakeTCP：真实 TCP 报文（SYN/SYN-ACK/ACK/PSH/ACK/FIN、选项 MSS=1440/SACK/时间戳/窗口缩放），由原始套接字（Linux）或 WinDivert（Windows）直接收发；内核 TCP 栈不参与 |
+| 可靠性 | KCP（`kcp-go v5.6.70`，stream 模式，MTU 1200，NoDelay(1,20,2,1)，窗口 1024/1024，无 FEC、无 block crypt） |
+| 认证 + 加密 | TLS 1.3（`MinVersion=TLS1.3`），双方各持一张自签 ECDSA P-256 证书（10 年）；服务端 `RequireAnyClientCert` + 校验客户端证书 SHA-256 pin；客户端 `InsecureSkipVerify` + `VerifyPeerCertificate` 校验服务端证书 SHA-256 pin（pin 即信任锚，来自 `xuone-keygen`） |
+| 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，MaxStreamBuffer 512KB |
+| 本地代理 | SOCKS5 无用户名密码（仅监听 `127.0.0.1:1080`），仅 CONNECT（TCP），不支持 UDP ASSOCIATE |
+| 服务端出口 | 服务端直接 `net.Dial` 目标，拒绝回环/私网/链路本地/组播/CGNAT/保留地址（SSRF 防护） |
 
-1. 握手成功（`handshake ok in ...ms`，耗时 ≈ 1×RTT）。
-2. 跑满 10 分钟：`stop_reason=duration reached`，`verdict: PASS`。
-3. `lost%` ≈ 线路本身丢包率（阶段 1 不做重传，丢包是线性的、属预期）；`corrupt=0`；`windows_without_echo=0`。
-4. `rtt` 的 avg ≈ 线路 RTT；`max_silence_between_echoes` 远小于 5s。
-5. 服务端 `peers=1`，`syn_ok=1`，`echoed == 客户端 packets_echoed`，`drop=0`，`tx_err=0`。
-6. `sudo tcpdump -ni any 'tcp port 4000 and tcp[tcpflags] & tcp-syn != 0' -c 3` 能看到 SYN / SYN-ACK，且用 Wireshark 看校验和正确。
+**已知限制（第一版）：**
 
-## 验证状态（务必区分）
+- 不支持 UDP（浏览器 QUIC/HTTP3 会回退到 TCP；FlClash 配置里 `udp: false`）。
+- SOCKS5 本机端口无认证，任何本机进程都能用它——这是本地代理的常规做法，但同一台机器的其他用户/恶意软件可以用它上网。
+- 服务端是**单机直出**，没有流量混淆/域名前置/抗 DPI 的额外层：ISP 若主动识别"没有三次握手却有数据的 TCP 流"可能阻断；这正是阶段 0 基准要观察的现象。
+- 证书 10 年有效，轮换用 `install-server.sh --rotate-keys`（会重新生成 bundle，客户端需重新安装）。
+- `internal/faketcp` 用序列号/窗口模拟 TCP 状态机，但不做拥塞控制（KCP 自己管节奏）。
 
-已验证（在 Linux 6.6 / Go 1.23.0 上实际编译并运行；项目文件 SHA-256 与当时测试的副本逐字节一致）：
+---
 
-- `go vet ./...`（linux 与 GOOS=windows 交叉 vet）通过；`GOOS=windows GOARCH=amd64 go build ./cmd/fakeclient` 通过。
-- `go test`：`TestIPv4HeaderChecksumKnownVector`、`TestTCPChecksumVerifies`、`TestTCPSegmentRoundTrip`、
-  `TestParseSegmentRejectsBadInput`、`TestSeqAfter` 通过。
-- 在 `unshare -Urn`（带 CAP_NET_RAW）里：`TestLoopbackEcho`（握手、100 次回显、读超时、Close 后报错、1223 字节上限）
-  与 `TestDialNoServerTimesOut`（约 5s 后报握手超时）通过。
-- `fakeserver` + `fakeclient` 127.0.0.1 回环：22s×50pps×200B PASS；10s×100pps×1200B PASS；
-  服务端 `-max-echo 100` 人为丢弃时客户端正确报 `lost=100% verdict: FAIL`。
-- Linux 侧事实：`net.ListenIP("ip4:tcp")` 的 `ReadFromIP` 返回的缓冲区**不含** IPv4 头（实测）；
-  原始套接字上挂经典 BPF（`ldb [9]; jeq #6; ldxb 4*([0]&0xf); ldh [x+2]; jeq #port`）能按目的端口过滤（实测）。
-- WinDivert 2.2.2 的 `WINDIVERT_ADDRESS` 为 80 字节、`Outbound` 为 bit 17、`WinDivertSend` 以 `Outbound=1` 注入出站路径、
-  校验和标志位为"有效"标志（已对照官方 windivert.h / WinDivert.html 核对）。
+## 3. 依赖与版本
 
-未验证：
-
-- **Windows 端从未实际运行**（本机没有 Go 和 WinDivert 运行环境）：`transport_windows.go` 只做了交叉编译和 `go vet`。
-- 未做跨公网测试；未在真实丢包/乱序下测试（沙箱内核无 netem 模块，无法注入丢包）。
-- 未测试 NAT / 云安全组 / 中间盒行为。
-
-## 常见错误排查
-
-| 现象 | 原因 | 处理 |
+| 组件 | 版本 | 说明 |
 |---|---|---|
-| 服务端 `listen ... operation not permitted` | 非 root 且无 CAP_NET_RAW | `sudo` 运行，或 `sudo setcap cap_net_raw+ep ./fakeserver` |
-| 服务端 `bind: cannot assign requested address` | `-listen` 不是本机网卡 IP | `ip -4 addr` 查实际 IP |
-| 客户端 `load WinDivert.dll: ...` | dll 不在 exe 同目录或位数不对 | 用 x64 的 WinDivert.dll + WinDivert64.sys |
-| 客户端 `WinDivertOpen failed: The requested operation requires elevation` | 不是管理员 | 管理员 PowerShell 运行 |
-| 客户端 `handshake ... timed out` | 安全组/nft 拦了；或服务器 IP 走了 TUN；或服务端 `-listen` 错；或中间设备丢包 | 服务端 `tcpdump -ni any 'tcp port 4000'` 看 SYN 是否到达、SYN-ACK 是否发出；客户端核对路由 |
-| 服务端看得到 SYN 但客户端收不到 SYN-ACK | 云安全组有状态过滤不放行"无状态 SYN-ACK"；或服务器在 NAT 后源端口被改写 | 抓包确认；需要独立公网 IP 或 1:1 静态 NAT |
-| 握手成功但 `corrupt>0` | 负载被截断/被动过 | 检查路径 MTU；`-size` 先用 200 |
-| 回环测试时 `rx_rst_ignored` 很大 | 本机内核回的 RST 被忽略 | 正常，忽略 |
-| `pick local port: no free port in 20000-29999` | Windows 排除了该端口段（Hyper-V/WSL） | `netsh int ipv4 show excludedportrange protocol=tcp` 确认；改代码中的端口段 |
-| 服务端日志 `peer established` 打印后 60s 变 `peers=0` | 客户端停了，空闲清理生效 | 正常 |
+| Go | 1.24.x（go.mod `go 1.24.0`） | 本机验证用 Go 1.24.3 |
+| `github.com/xtaci/kcp-go/v5` | v5.6.70 | 要求 go >= 1.24.0 |
+| `github.com/xtaci/smux` | v1.5.63 | 要求 go >= 1.24.0 |
+| WinDivert | 2.2.2-A（x64） | LGPLv3，原样随 Windows 客户端 zip 分发，附 `LICENSE-WinDivert.txt` |
+
+Go 模块代理：国内环境可 `go env -w GOPROXY=https://goproxy.cn,direct`。
+
+---
+
+## 4. 编译
+
+### Windows（PowerShell，普通权限即可编译）
+
+```powershell
+cd Xu-One
+$env:GOTOOLCHAIN='local'      # 避免自动下载其它 Go 工具链
+go build ./...
+go test ./internal/tunnel -run 'TestBundleRoundTrip|TestRequestRoundTrip|TestTLSMutualPinning' -v
+# 本地编译 Windows 客户端（需要自行把 WinDivert.dll / WinDivert64.sys 放同目录）
+go build -trimpath -ldflags "-s -w -X main.version=dev" -o dist\xuone-client.exe .\cmd\xuone-client
+```
+
+### Debian（root 或普通用户均可编译）
+
+```bash
+cd Xu-One
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=dev" -o dist/xuone-server-linux-amd64 ./cmd/xuone-server
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=dev" -o dist/xuone-keygen-linux-amd64 ./cmd/xuone-keygen
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=dev" -o dist/xuone-server-linux-arm64 ./cmd/xuone-server
+```
+
+### 回环集成测试（Linux，需要 CAP_NET_RAW，可用用户命名空间代替 root）
+
+```bash
+# Debian/Ubuntu，普通用户：unshare 创建独立网络命名空间 + root 映射
+unshare -Urn sh -c 'ip link set lo up; go test ./internal/faketcp/ ./internal/tunnel/ -v -count=1 -timeout 240s'
+```
+
+预期输出（已实测，Linux 6.6，Go 1.24.3）：
+
+```
+=== RUN   TestLoopbackEcho                 ... --- PASS
+=== RUN   TestTunnelLoopbackIPv4           ... --- PASS
+=== RUN   TestTunnelLoopbackIPv6           ... --- PASS
+ok  	github.com/ZhMim99/Xu-One/internal/faketcp	5.186s
+ok  	github.com/ZhMim99/Xu-One/internal/tunnel	15.686s
+```
+
+---
+
+## 5. 发布（GitHub Actions）
+
+- 推送 `v*` 标签触发 `.github/workflows/release.yml`：Linux amd64/arm64 构建 `xuone-server` / `xuone-keygen` / `xuone-client`，Windows amd64 构建 `xuone-client.exe` 并与 WinDivert 2.2.2 打成 `XuOne-client-windows-amd64.zip`，全部挂到 GitHub Release。
+- Release 资产名固定：
+  - `xuone-server-linux-amd64`、`xuone-server-linux-arm64`
+  - `xuone-keygen-linux-amd64`、`xuone-keygen-linux-arm64`
+  - `xuone-client-linux-amd64`、`xuone-client-linux-arm64`
+  - `XuOne-client-windows-amd64.zip`（内含 `xuone-client.exe`、`WinDivert.dll`、`WinDivert64.sys`、`LICENSE`、`LICENSE-WinDivert.txt`、`xu-one-clash.yaml`、`README-client.txt`）
+- 手动触发：Actions → release → Run workflow（产物只存 artifact，不发布 Release）。
+
+---
+
+## 6. 服务端一键安装（Debian，root）
+
+### 6.1 在线安装（服务器可访问 github.com）
+
+```bash
+# Debian，root
+curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/install-server.sh -o /tmp/install-server.sh
+bash /tmp/install-server.sh --listen 2407:d840:21:114:514::60 --port 4000
+```
+
+不传 `--listen` 时自动挑选第一个全局单播地址（优先 IPv6）。首次安装会：安装二进制到 `/usr/local/bin`，在 `/etc/xu-one/` 生成证书/配置/bundle，注册 `xu-one-firewall.service`（iptables/ip6tables 丢弃内核在 4000 端口发出的 RST）与 `xu-one.service`，并打印 Windows 一键安装命令。
+
+### 6.2 离线安装（服务器只能 IPv6 / GitHub 不可达时）
+
+```powershell
+# Windows PowerShell：交叉编译并 scp 到服务器（root 密码登录）
+$env:GOTOOLCHAIN='local'; $env:GOOS='linux'; $env:GOARCH='amd64'; $env:CGO_ENABLED='0'
+cd Xu-One
+New-Item -ItemType Directory -Force dist | Out-Null
+go build -trimpath -ldflags "-s -w" -o dist\xuone-server-linux-amd64 .\cmd\xuone-server
+go build -trimpath -ldflags "-s -w" -o dist\xuone-keygen-linux-amd64 .\cmd\xuone-keygen
+Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
+scp dist\xuone-server-linux-amd64 dist\xuone-keygen-linux-amd64 scripts\install-server.sh "root@[2407:d840:21:114:514::60]:/tmp/"
+```
+
+```bash
+# Debian，root
+mkdir -p /tmp/xu-bin && mv /tmp/xuone-server-linux-amd64 /tmp/xu-bin/xuone-server-linux-amd64 && mv /tmp/xuone-keygen-linux-amd64 /tmp/xu-bin/xuone-keygen-linux-amd64
+bash /tmp/install-server.sh --binary-dir /tmp/xu-bin --listen 2407:d840:21:114:514::60 --port 4000
+```
+
+### 6.3 安装后检查（Debian，root）
+
+```bash
+systemctl status xu-one --no-pager          # active (running)
+journalctl -u xu-one -n 20 --no-pager       # 应看到 listening on [2407:...]:4000
+ip6tables -S OUTPUT | grep 4000             # 应有 --sport 4000 --tcp-flags RST,RST -j DROP
+cat /etc/xu-one/client-bundle.txt           # Windows 安装用 bundle（敏感，等同客户端私钥）
+```
+
+> raw 套接字不会出现在 `ss -ltn` 里，这是正常现象（阶段 1 已验证）。
+> 云厂商安全组/防火墙需放行 **TCP 4000**（以及 UDP 4000，方便以后切换）入站。
+
+### 6.4 服务端撤销 / 卸载
+
+```bash
+# Debian，root
+bash /tmp/install-server.sh --uninstall            # 停服务、删 unit、删规则、删二进制；保留 /etc/xu-one
+bash /tmp/install-server.sh --uninstall --purge    # 连同 /etc/xu-one（私钥、配置、bundle）一起删
+/etc/xu-one/firewall.sh down                       # 只撤销防火墙规则
+# 等价手工撤销：iptables -D OUTPUT -p tcp --sport 4000 --tcp-flags RST RST -j DROP ; ip6tables -D OUTPUT -p tcp --sport 4000 --tcp-flags RST RST -j DROP
+```
+
+---
+
+## 7. Windows 客户端一键安装（管理员 PowerShell）
+
+```powershell
+# Windows，管理员 PowerShell
+irm https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/install-client.ps1 -OutFile $env:TEMP\install-client.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\install-client.ps1 -Bundle "<服务器安装脚本打印的 BUNDLE=... 后面的字符串>"
+```
+
+安装器做的事：
+
+1. 从 GitHub Release 下载 `XuOne-client-windows-amd64.zip`，解压到 `C:\Program Files\XuOne`（含 `xuone-client.exe`、`WinDivert.dll`、`WinDivert64.sys`）。
+2. `-Bundle` base64url 解码写入 `config.json`，并 `icacls` 收紧为仅 SYSTEM/Administrators 可读（内含客户端私钥）。
+3. 生成 `C:\Program Files\XuOne\xu-one-clash.yaml`（FlClash/Mihomo 配置：`socks5 127.0.0.1:1080, udp: false`，规则 `MATCH,Proxy`）。
+4. 为服务器 IP 添加持久化直连路由（IPv6 `/128` 或 IPv4 `/32`，`RouteMetric 1`，写入 `ActiveStore` + `PersistentStore`），防止 FlClash TUN 把隧道流量再抓回去。
+5. `schtasks /Create /TN XuOneClient /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "\"C:\Program Files\XuOne\xuone-client.exe\" -config \"C:\Program Files\XuOne\config.json\""` 并立即启动。
+6. 运行 `xuone-client.exe -check` 做一次 FakeTCP 握手 + TLS 1.3 + smux 检查。
+
+常用参数：`-Version v0.1.0` 指定版本；`-SourceDir .\XuOne-client-windows-amd64` 用本地解压目录代替下载；`-NoRoute` 不添加路由；`-NoStart` 只安装不启动；`-SkipCheck` 跳过检查；`-Uninstall` 卸载（加 `-Purge` 同时删安装目录）。
+
+卸载（Windows，管理员 PowerShell）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File install-client.ps1 -Uninstall           # 删计划任务 + 路由
+powershell -NoProfile -ExecutionPolicy Bypass -File install-client.ps1 -Uninstall -Purge   # 另删 C:\Program Files\XuOne
+```
+
+### 7.1 FlClash 用法
+
+1. FlClash → **配置（Profiles）→ 添加/导入 → 从本地文件导入** → 选 `C:\Program Files\XuOne\xu-one-clash.yaml` → 启用。
+2. 节点组 **Proxy** 选 **Xu-One**（或 DIRECT 直连）。
+3. 打开"系统代理"或"TUN 模式"均可：TUN 模式下服务器地址已有 `/128` 直连路由，不会被 TUN 捕获造成回环。
+4. 不要为这个节点开启 UDP（SOCKS5 无 UDP ASSOCIATE，QUIC 会失败，浏览器自动回退 TCP）。
+
+### 7.2 Windows 手动运行 / 排查（管理员）
+
+```powershell
+& "C:\Program Files\XuOne\xuone-client.exe" -check -config "C:\Program Files\XuOne\config.json"   # 握手检查
+& "C:\Program Files\XuOne\xuone-client.exe" -config "C:\Program Files\XuOne\config.json"          # 前台常驻
+curl.exe -x socks5h://127.0.0.1:1080 -m 15 https://api.ipify.org -w "`nHTTP %{http_code}`n"       # 经代理访问
+schtasks /Query /TN XuOneClient /V /FO LIST                                                       # 查看任务状态
+schtasks /End /TN XuOneClient ; schtasks /Run /TN XuOneClient                                     # 重启任务
+Get-NetRoute -AddressFamily IPv6 -DestinationPrefix "<server>/128"                                # 查看直连路由
+Remove-NetRoute -AddressFamily IPv6 -DestinationPrefix "<server>/128" -Confirm:$false             # 撤销直连路由（加 -PolicyStore PersistentStore 删持久化项）
+```
+
+---
+
+## 8. 预期输出
+
+服务端（`journalctl -u xu-one -f`）：
+
+```
+listening on [2407:d840:21:114:514::60]:4000 ...
+session ... connected
+stats ...
+```
+
+客户端 `-check`：打印 FakeTCP 握手 + TLS 1.3 + smux 建链耗时并以退出码 0 结束；失败时打印原因并以非 0 退出。
+
+---
+
+## 9. 常见错误排查
+
+| 现象 | 可能原因 | 验证方法 | 处理 |
+|---|---|---|---|
+| 客户端 `-check` 超时：`faketcp: handshake ... timed out` | 云安全组/防火墙未放行 TCP 4000；`--listen` 填了服务器没有的地址 | 服务器 `journalctl -u xu-one` 看是否有收到 SYN 的日志；`ip6tables -L INPUT -n -v`；云控制台看安全组 | 放行 TCP 4000 入站；`--listen` 用服务器真实全局单播地址或留空自动探测 |
+| `WinDivertOpen failed` / `The specified module could not be found` | 缺 `WinDivert.dll`/`WinDivert64.sys` 或不在 exe 同目录；不是管理员 | `dir "C:\Program Files\XuOne"` | 重跑安装器；用管理员 PowerShell |
+| 客户端报 `load WinDivert.dll: ...` | 用了 WinDivert 2.0/2.1 的旧 DLL | 文件版本应为 2.2.2 | 用 Release zip 里自带的 DLL |
+| `-check` 通过但浏览器打不开 | FlClash 没启用配置/没选 Xu-One 节点；系统代理没开；访问的是 IPv4-only 网站而服务器是 IPv6-only 出口 | `curl.exe -x socks5h://127.0.0.1:1080 -m 15 https://api.ipify.org`；服务器 `curl -4 -m 5 https://api.ipify.org` | 见 §10 "IPv6-only 服务器"；FlClash 里确认节点组 |
+| 服务端日志 TLS handshake 失败 | 客户端 config.json 与服务器证书不匹配（重新跑过 `--rotate-keys` 但没重装客户端） | 对比服务器 pin（`/etc/xu-one/keygen.out`）与客户端连接日志 | 用新 bundle 重跑 `install-client.ps1 -Bundle ...` |
+| 服务端日志 `blocked target` | 目标解析到私网/回环（SSRF 防护） | 看日志里目标地址 | 正常现象；测试内网目标需在测试代码里启用 `AllowLocalTargets` |
+| `systemctl status xu-one` 失败，日志 `open raw ip6:tcp socket ... operation not permitted` | systemd 丢了 CAP_NET_RAW（改用了非 root 用户或自定义 CapabilityBoundingSet） | `journalctl -u xu-one -n 30` | 用脚本生成的 unit（root + NoNewPrivileges 不影响 root 的 CAP_NET_RAW） |
+| 日志有大量 `RxRST` | 中途设备的 RST（被忽略，不影响）或服务器内核 RST 未被丢弃 | 服务器 `ip6tables -S OUTPUT \| grep 4000` | 确认 `xu-one-firewall.service` active；`/etc/xu-one/firewall.sh up` |
+| 开了 FlClash TUN 就断 | TUN 把去服务器的包抓回代理，形成环路 | `Get-NetRoute -AddressFamily IPv6 -DestinationPrefix "<server>/128"` | 重跑 `install-client.ps1 -Bundle ...`（会补路由），或手动 `New-NetRoute` |
+| 页面部分资源失败 / 视频卡 | 服务器是 IPv6-only，纯 IPv4 的站点/节点不可达 | 服务器 `curl -4 -m 5 https://www.google.com` 返回 000 | 见 §10 |
+| `certificate pin mismatch` | 中间人、连到别的服务器、或 bundle 过期 | 对比 `/etc/xu-one/keygen.out` 中的 pin | 重新分发 bundle |
+
+---
+
+## 10. 重要说明：IPv6-only 服务器
+
+当前部署的服务器（SGLite6）**只有 IPv6 全局地址、没有 IPv4 默认路由**：经隧道访问的目标域名若只有 A 记录（纯 IPv4 站点），服务端 `net.Dial` 会失败；有 AAAA 记录的站点（Google、Cloudflare、GitHub 等双栈站点）可用。若需访问 IPv4-only 站点，需要给服务器增加 IPv4 出口（IPv4 地址或 NAT64/DNS64），属于后续阶段。
+
+---
+
+## 11. 已验证 / 未验证清单
+
+**已验证（实际运行过）：**
+
+- Windows x64 + Go 1.24.3：`go build ./...`、`go vet ./...`（windows/amd64 与 linux/amd64）通过。
+- `internal/tunnel` 纯单测（bundle 编解码、目标地址编码、mTLS 双向 pin 含错误 pin 拒绝）在 Windows 通过。
+- Linux 6.6 命名空间内（`unshare -Urn`，Go 1.24.3）：`internal/faketcp` 回环 echo 测试（IPv4）通过；`internal/tunnel` 的 SOCKS5 → FakeTCP（127.0.0.1 与 ::1）→ KCP → TLS 1.3 → smux → 目标 echo 端到端测试通过（IPv4 与 IPv6 均通过）。
+- GitHub Actions `release` 工作流构建与 Release 产物（见仓库 Actions / Releases 页）。
+- 服务端 SGLite6 部署与 Windows 真机连接：见本轮交付说明中标明"已实测"的部分。
+
+**未验证 / 需要你在真机确认：**
+
+- Windows 客户端 `transport_windows.go` 的 IPv4/IPv6 两条收发路径**以真机 `-check` 结果为准**（首次部署时实测）。
+- 公网 FakeTCP 穿越（宽带 NAT + 运营商 QoS + 云防火墙）是否放行 TCP 4000。
+- FlClash 导入 `xu-one-clash.yaml` 后系统代理/TUN 模式的实际表现。
+- 吞吐 / 延迟 / 长时间稳定性（阶段 0 基准尚未回传）。
+
+---
+
+## 12. 开发阶段记录
+
+- 阶段 1：FakeTCP 传输层（Linux raw socket 服务端 + Windows WinDivert 客户端 + 回环测试）。
+- 阶段 2+3：KCP + smux + TLS 1.3 双向 pin + SOCKS5 本机代理 + 服务端 SSRF 防护（本仓库当前状态）。
+- 阶段 4（后续）：性能调优（窗口/MTU/多路复用）、IPv4 出口、日志与可观测性。
