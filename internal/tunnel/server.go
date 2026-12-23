@@ -36,17 +36,23 @@ func configureKCP(sess *kcp.UDPSession, mtu, window int) {
 // newSmuxConfig returns the smux settings used on both ends. Protocol version
 // 2 has per-stream receive windows, which keeps one large download from
 // starving interactive streams. Keep-alives detect a dead tunnel within ~30s.
-// The buffers are sized for high-BDP / lossy links: 16 MiB per session and
-// 2 MiB per stream allow in-flight data to keep flowing while KCP recovers
-// lost segments.
+//
+// Stream/session buffers are deliberately bounded: smux runs over a single
+// ordered KCP byte stream, so anything the server has already committed to
+// smux is ahead of every later stream's SYN/ReplyOK in that stream. With
+// 2 MiB per stream (and 16 MiB per session), closing a saturated video stream
+// during a seek left several MiB of dead bytes queued ahead of the next
+// connection, stalling it for 15s+ on a lossy link. 256 KiB/stream and 4 MiB
+// total keep the head-of-line stall to a fraction of a second while still
+// covering the bandwidth-delay product of a ~10 Mbps, 250 ms link.
 func newSmuxConfig() *smux.Config {
 	c := smux.DefaultConfig()
 	c.Version = 2
 	c.KeepAliveInterval = 10 * time.Second
 	c.KeepAliveTimeout = 30 * time.Second
 	c.MaxFrameSize = 32768
-	c.MaxReceiveBuffer = 16 << 20
-	c.MaxStreamBuffer = 2 << 20
+	c.MaxReceiveBuffer = 4 << 20
+	c.MaxStreamBuffer = 256 << 10
 	return c
 }
 
@@ -128,9 +134,6 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 	defer pc.Close()
-	if s.cfg.TxRateKBps > 0 {
-		pc.SetSendRate(txBytesPerSec(s.cfg.TxRateKBps))
-	}
 
 	ln, err := kcp.ServeConn(s.block, s.cfg.FECData, s.cfg.FECParity, pc)
 	if err != nil {
@@ -198,7 +201,12 @@ func (s *Server) handleSession(kc *kcp.UDPSession) {
 	defer kc.Close()
 	remote := kc.RemoteAddr().String()
 
-	tlsConn := tls.Server(kc, s.tlsConf)
+	// Pace before KCP (not in FakeTCP WriteTo); see pacedConn.
+	var transport net.Conn = kc
+	if rate := txBytesPerSec(s.cfg.TxRateKBps); rate > 0 {
+		transport = newPacedConn(kc, rate, kcpWireFactor(s.cfg.MTU, s.cfg.FECData, s.cfg.FECParity))
+	}
+	tlsConn := tls.Server(transport, s.tlsConf)
 	_ = tlsConn.SetDeadline(time.Now().Add(authTimeout))
 	if err := tlsConn.Handshake(); err != nil {
 		s.logger.Printf("session %s: TLS handshake failed: %v", remote, err)

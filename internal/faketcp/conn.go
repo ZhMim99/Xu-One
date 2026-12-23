@@ -33,6 +33,10 @@ const (
 	// pacedOverhead is the approximate IP+TCP header size charged on top of
 	// the payload when a send rate is configured (IPv4 20+20; IPv6 adds 20).
 	pacedOverhead = 40
+	// pacerQueueSize bounds the asynchronous send queue used when pacing is
+	// enabled. It is large enough to absorb a full KCP window burst without
+	// blocking kcp-go's post-processing goroutine.
+	pacerQueueSize = 4096
 )
 
 // MaxPeers is the default upper bound on how many remote endpoints a listener
@@ -118,6 +122,12 @@ type datagram struct {
 	payload []byte
 }
 
+// pacedSegment is one encrypted KCP datagram waiting for its paced wire slot.
+type pacedSegment struct {
+	addr netip.AddrPort
+	data []byte
+}
+
 // Stats are cumulative counters. They are read with Stats().
 type Stats struct {
 	rxSegments  atomic.Uint64
@@ -197,6 +207,15 @@ type PacketConn struct {
 	peers  map[netip.AddrPort]*peer
 	closed bool
 	pacer  sendPacer
+
+	// Asynchronous pacing (used only when SetSendRate(>0) was called).
+	// WriteTo copies the payload into pqueue and returns immediately so the
+	// caller (kcp-go's postProcess goroutine) never blocks on the rate
+	// schedule; pacerLoop drains pqueue at the configured rate and performs
+	// the actual raw-socket sends. This keeps kcp-go's fixed-size output
+	// channel from overflowing and dropping segments under a configured rate.
+	pacerOnce sync.Once
+	pqueue    chan pacedSegment
 
 	// Handshake / resource hygiene (set at construction, immutable afterwards).
 	maxPeers        int
@@ -627,11 +646,60 @@ func (c *PacketConn) SetSendRate(bytesPerSec int64) {
 	}
 	c.pacer.next = time.Time{}
 	c.pacer.mu.Unlock()
+	if bytesPerSec > 0 {
+		c.pacerOnce.Do(func() {
+			c.pqueue = make(chan pacedSegment, pacerQueueSize)
+			go c.pacerLoop()
+		})
+	}
+}
+
+// pacerRate returns the configured send rate in bytes/s (0 = unlimited).
+func (c *PacketConn) pacerRate() float64 {
+	c.pacer.mu.Lock()
+	r := c.pacer.rate
+	c.pacer.mu.Unlock()
+	return r
+}
+
+// pacerLoop sends queued datagrams evenly spaced according to pacer.rate.
+func (c *PacketConn) pacerLoop() {
+	for {
+		select {
+		case <-c.done:
+			return
+		case seg := <-c.pqueue:
+			c.pacer.wait(len(seg.data) + pacedOverhead)
+			c.sendPaced(seg)
+		}
+	}
+}
+
+// sendPaced performs the raw send for one paced datagram. Errors are counted
+// and otherwise ignored: a paced datagram has left kcp-go's hands and KCP
+// will retransmit it if it never arrives.
+func (c *PacketConn) sendPaced(seg pacedSegment) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if err := c.writeExpired(); err != nil {
+		return
+	}
+	p := c.peers[seg.addr]
+	if p == nil {
+		return
+	}
+	_ = c.sendPeerLocked(p, flagPSH|flagACK, seg.data)
 }
 
 // WriteTo sends p as exactly one fake TCP segment (PSH|ACK) to addr.
-// It never retransmits. If a send rate is configured it blocks until the
-// segment fits the pacing schedule.
+// It never retransmits. With no send rate configured it transmits
+// synchronously. With a send rate configured it copies p into the bounded
+// pacing queue and returns as soon as the copy is queued (blocking only when
+// the queue is full), so kcp-go's output channel is not held up by the rate
+// schedule.
 func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -643,10 +711,16 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Pace before taking c.mu so waiting does not block incoming segment
-	// processing. kcp-go has one writer goroutine per session, so per-peer
-	// sequence order is still the wire order.
-	c.pacer.wait(len(p) + pacedOverhead)
+	if c.pacerRate() > 0 {
+		buf := make([]byte, len(p))
+		copy(buf, p)
+		select {
+		case c.pqueue <- pacedSegment{addr: ap, data: buf}:
+			return len(p), nil
+		case <-c.done:
+			return 0, net.ErrClosed
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {

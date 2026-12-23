@@ -69,8 +69,8 @@ Xu-One/
 | KCP 加密 / 防重放 | **v0.3.0 起**：预共享密钥 `psk`（base64 的 32 字节随机数，两端一致）经 HKDF-SHA256 派生两把方向密钥（`client-to-server` / `server-to-client` 的 info 不同），用 `kcp.NewAEADCrypt` 的 XChaCha20-Poly1305（24 字节随机 nonce/包，16 字节 tag）；两端各自 Seal=出方向、Open=入方向，反射回发送端的包解不开。FakeTCP 层另有**有限窗口**的重复包缓存（最近 8192 个载荷的 SHA-256 前 16 字节，仅内存、重启丢失，只是缓解，不是安全边界） |
 | 握手状态管理 | **v0.3.0 起**：SYN 的 ISN 带无状态预认证（低 16 位 = 截断 HMAC-SHA256(synKey, 30s 时间窗 ‖ 高 16 位随机数)），校验失败不分配状态、不回包；peer 只有收到通过 AEAD 校验的载荷才转 `established`；半开超时 6s（FIFO，名额满时先淘汰最老的半开 peer，已建立的不淘汰），established 空闲 60s 清理；会话名额满时优先关闭未完成认证（10s 内未完成 TLS 握手）的会话 |
 | 认证 + 加密 | TLS 1.3（`MinVersion=TLS1.3`），双方各持一张自签 ECDSA P-256 证书（10 年）；服务端 `RequireAnyClientCert` + 校验客户端证书 SHA-256 pin；客户端 `InsecureSkipVerify` + `VerifyPeerCertificate` 校验服务端证书 SHA-256 pin（pin 即信任锚，来自 `xuone-keygen`） |
-| 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，MaxReceiveBuffer 16MB，MaxStreamBuffer 2MB |
-| 抗突发 | FakeTCP `inboxSize` 8192 个报文；可选 `tx_rate_kbps` 在两端的 FakeTCP 发送路径做匀速限速（pacing，默认 0=不限）；每 5 秒打印一次 KCP 重传/丢包/FEC 恢复与 `rx_dropped` |
+| 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，MaxReceiveBuffer 4MB，MaxStreamBuffer 256KB（v0.3.1 起，防止关闭大流后旧数据阻塞新流，见 §8.3） |
+| 抗突发 | FakeTCP `inboxSize` 8192 个报文；可选 `tx_rate_kbps` 在 **KCP 之前**（TLS/smux 写入侧 `pacedConn` 令牌桶）按线路速率匀速限速，默认 0=不限；每 5 秒打印一次 KCP 重传/丢包/FEC 恢复与 `rx_dropped` |
 | 本地代理 | SOCKS5 无用户名密码（仅监听 `127.0.0.1:1080`），仅 CONNECT（TCP），不支持 UDP ASSOCIATE |
 | 服务端出口 | 服务端直接 `net.Dial` 目标，拒绝回环/私网/链路本地/组播/CGNAT/保留地址（SSRF 防护） |
 
@@ -330,13 +330,13 @@ stats ...
 | `fec_data` | `10` | KCP FEC 数据分片数；与 `fec_parity` 同时为 0 视为未设置 → 用默认值 |
 | `fec_parity` | `3` | KCP FEC 校验分片数；设 0（且 `fec_data > 0`）显式关闭 FEC；`fec_data + fec_parity` 不能超过 256 |
 | `kcp_window` | `4096` | KCP 发送/接收窗口（报文数），范围 16..65535 |
-| `tx_rate_kbps` | `0` | 该端 FakeTCP 发送路径的匀速限速（kbit/s，0=不限）。看视频卡顿时优先在**服务端**设置（下行是瓶颈）；客户端设置则限制上行了 |
+| `tx_rate_kbps` | `0` | 该端发送方向的匀速限速（kbit/s，0=不限）。换算：`bytes/s = tx_rate_kbps * 1000 / 8`，并按 KCP 头/AEAD/FEC 线损系数折算到应用层写入。看视频卡顿时优先在**服务端**设置（下行是瓶颈），建议设为实际线路带宽的 ~80%；客户端设置则限制上行了 |
 
 > ⚠ **两端 `fec_data` / `fec_parity` 必须一致**（kcp-go 不做 FEC 协商，不一致会解不开包）。`kcp_window` 两端可以不同，但建议一致。`tx_rate_kbps` 是各端独立的本端发送限速。
 
 `xuone-keygen` 对应参数：`-fec-data 10 -fec-parity 3 -kcp-window 4096 -tx-rate-kbps 0`（写入服务端 config.json 与客户端 bundle；客户端 bundle 的 `tx_rate_kbps` 固定 0，客户端如需限速手工改 client config.json）。
 
-限速实现：`faketcp.PacketConn.SetSendRate(bytesPerSec)`，在 `WriteTo` 取锁前按 `len(payload)+40` 字节（近似 IP+TCP 头开销）计算时间槽并 sleep，把突发平滑成匀速；SYN/SYN-ACK 握手不受限。换算：`bytes/s = tx_rate_kbps * 1000 / 8`。
+限速实现（v0.3.1 起）：限速点在 **KCP 之上**（`internal/tunnel/pacer.go` 的 `pacedConn`，包在 KCP session 与 TLS 之间），而不是 FakeTCP `WriteTo`。原因：在 `WriteTo` sleep 会阻塞 kcp-go 的 post-processing goroutine，导致 `chPostProcessing`（容量 2048）填满后 kcp-go 静默丢段并触发重传风暴。放在 KCP 之前后，smux/TLS 写入被匀速切成小批，KCP 每次只 flush 小窗口，不再把瓶颈队列一次性灌满。`faketcp.PacketConn.SetSendRate` 仍保留为非阻塞队列实现（单测覆盖），但隧道不再调用它。
 
 每 5 秒统计日志：
 

@@ -257,10 +257,6 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	// Pace all KCP output before the first KCP packet is sent.
-	if c.cfg.TxRateKBps > 0 {
-		pc.SetSendRate(txBytesPerSec(c.cfg.TxRateKBps))
-	}
 	ks, err := kcp.NewConn2(raddr, c.block, c.cfg.FECData, c.cfg.FECParity, pc)
 	if err != nil {
 		_ = pc.Close()
@@ -268,7 +264,13 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 	}
 	configureKCP(ks, c.cfg.MTU, c.cfg.KCPWindow)
 
-	lc := &livenessConn{Conn: ks, timeout: clientIdleTimeout}
+	// Pace before KCP (not in FakeTCP WriteTo) so kcp-go's post-processing
+	// goroutine never blocks on the rate schedule; see pacedConn.
+	var transport net.Conn = ks
+	if rate := txBytesPerSec(c.cfg.TxRateKBps); rate > 0 {
+		transport = newPacedConn(ks, rate, kcpWireFactor(c.cfg.MTU, c.cfg.FECData, c.cfg.FECParity))
+	}
+	lc := &livenessConn{Conn: transport, timeout: clientIdleTimeout}
 	tlsConn := tls.Client(lc, c.tlsConf)
 	_ = tlsConn.SetDeadline(time.Now().Add(authTimeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
