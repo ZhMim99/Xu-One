@@ -475,6 +475,14 @@ unshare -n sh -c '
 - 实测（AWS MY V6，真实公网，100MB `proof.ovh.net` 交替各 5 次中位数）：默认 1024 发送窗口 Xu-One 100.04Mbps vs filefox/kcp-over-tcp 129.69Mbps = **77.1%**；服务端与客户端配置 `"kcp_send_window": 1536` 时 **119.05 vs 120.3Mbps = 99.0%**。说明 1536 能让高 BDP 公网链路跑满，但在 100Mbps netem 队列上会因约 2MB 排队延迟触发 KCP 重传，吞吐仅约 44Mbps，因此默认仍取 1024；高带宽低延迟线路可按需把两端 `kcp_send_window` 调到 1536。
 - netem 档位（AWS 隔离 netns，默认 1024，2026-12-23）：RTT 50ms/0.1%/100Mbps 约 58–60Mbps（v0.3.0 55.64，≥90%）；RTT 200ms/5%/20Mbps 中位约 10.5Mbps（v0.3.0 9.07，≥90%）。120 秒连续拖动（57 轮、285 条新连接）：0 失败，最大建立 197ms（<3s）。
 
+## 8.6 v0.3.4：多会话并发窗口预算 & 断流修复
+
+- 根因一：`sharedSendWindowSize` 原实现为 `base / (active * 2)`，4 个活跃会话时每个仅分到配置窗口的 1/8，总在途预算只有单会话的一半。已改为 `base / active`（下限 64），聚合在途预算等于单会话 `kcp_send_window`。
+- 根因二：服务端写 smux 流遇到 `wn=0` 的正常关流（`io.ErrClosedPipe`，如浏览器取消视频流）也被当成致命错误并关闭整个 smux 会话，导致同会话其它下载被掐断（`curl (56)`）。现在只有部分写（`wn>0`）或非正常关流错误才关闭整个会话。
+- 新增测试：`TestSharedSendWindowSize`、`TestRelayClosedStreamZeroWriteNotFatal`、`TestRelayPartialWriteIsFatal`、`TestConcurrentThroughputDownload`；新增 Windows 并发测速脚本 `scripts/bench-concurrent.ps1`。
+- 实测（AWS MY V6，真实线路 Windows → AWS，`kcp_send_window=1536`，Vultr 新加坡 100MB，5 轮）：单流中位 156.94Mbps；4 并发中位 161.11Mbps（102.7%）；8 并发中位 163.03Mbps（103.9%）；5 轮 65 次下载 0 中断。测试期间 speed.cloudflare.com 持续 429，改用 Vultr 目标。
+- netem（100Mbps/25ms/0.1%，默认 1024）：单流 55.6、4 并发 63.1（113.5%）、8 并发 70.9（127.4%），0 失败；120 秒连续拖动 54 轮 270 连接 0 失败，最大建立 361ms。安全回归与 Windows 全量测试通过。
+
 ---
 
 ## 9. 常见错误排查

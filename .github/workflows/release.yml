@@ -82,6 +82,7 @@ jobs:
           cp scripts/onekey-windows.bat dist/pkg/onekey-windows.bat
           cp scripts/upgrade-windows.ps1 dist/pkg/upgrade-windows.ps1
           cp scripts/upgrade-windows.bat dist/pkg/upgrade-windows.bat
+          cp scripts/bench-concurrent.ps1 dist/pkg/bench-concurrent.ps1
           (cd dist/pkg && zip -q -r ../XuOne-client-windows-amd64.zip .)
           ls -l dist
       - uses: actions/upload-artifact@v4

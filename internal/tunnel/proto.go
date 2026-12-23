@@ -108,6 +108,10 @@ func HostPort(atyp byte, addr []byte, port uint16) string {
 	return net.JoinHostPort(net.IP(addr).String(), ps)
 }
 
+func isBenignClosedStreamError(err error) bool {
+	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed)
+}
+
 type closeWriter interface {
 	CloseWrite() error
 }
@@ -163,8 +167,16 @@ func RelayHalfCloseIdle(a, b io.ReadWriteCloser, idle time.Duration) (fatalA boo
 				}
 				if werr != nil {
 					if dst == a {
-						fatal.Store(true)
-						log.Printf("relay: write to smux stream failed (%d/%d bytes): %v; closing session to avoid partial frame", wn, n, werr)
+						// Closing the stream normally (client cancelled or finished)
+						// produces io.ErrClosedPipe with 0 bytes written. Nothing was
+						// put on the wire, so the smux session framing is intact and
+						// sibling streams on the same session must keep running.
+						// Only a partial write (or an unexpected stream failure after
+						// some bytes were accepted) can desynchronize the session.
+						if wn > 0 || !isBenignClosedStreamError(werr) {
+							fatal.Store(true)
+							log.Printf("relay: write to smux stream failed (%d/%d bytes): %v; closing session to avoid partial frame", wn, n, werr)
+						}
 						_ = a.Close()
 						_ = b.Close()
 					}

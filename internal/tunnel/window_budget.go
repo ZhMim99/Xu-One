@@ -171,10 +171,10 @@ func (b *serverWindowBudget) rebalance(key string) {
 
 // sharedSendWindowSize returns the per-session KCP send window when active
 // sessions share one configured send-window budget. One active session keeps
-// the full base window (single-stream throughput unchanged). With N > 1 active
-// sessions each gets base/(2*N) (at least minSharedSendWindow), leaving
-// headroom so that the pool's aggregate in-flight queue stays small enough to
-// keep new-connection setup well under 3s even on a lossy, buffered link.
+// the full base window. With N > 1 active sessions each gets base/N (at least
+// minSharedSendWindow), so the pool's aggregate in-flight budget stays equal
+// to a single session's configured window instead of multiplying with the pool
+// size, while still allowing the aggregate to reach the link BDP.
 func sharedSendWindowSize(base int, active int) int {
 	if base <= 0 {
 		base = DefaultKCPSendWindow
@@ -182,7 +182,7 @@ func sharedSendWindowSize(base int, active int) int {
 	if active <= 1 {
 		return base
 	}
-	per := base / (active * 2)
+	per := base / active
 	if per < minSharedSendWindow {
 		per = minSharedSendWindow
 	}

@@ -281,9 +281,11 @@ func (s *Server) handleStream(sess *smux.Session, stream *smux.Stream, session s
 	}
 	budgetSession.addCancel(streamID, cancelFn)
 	defer budgetSession.removeCancel(streamID)
-	if _, err := stream.Write([]byte{ReplyOK}); err != nil {
+	if n, err := stream.Write([]byte{ReplyOK}); err != nil {
 		_ = conn.Close()
-		_ = sess.Close()
+		if n > 0 || !isBenignClosedStreamError(err) {
+			_ = sess.Close()
+		}
 		return
 	}
 	if RelayHalfCloseIdle(stream, conn, serverHalfCloseIdle) {
