@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtaci/kcp-go/v5"
@@ -203,6 +204,29 @@ func (c *Client) maintain(ctx context.Context) {
 	}
 }
 
+// clientIdleTimeout is how long the client tolerates receiving no bytes at all
+// from the server before treating the tunnel as dead and reconnecting. smux on
+// both ends sends a keepalive NOP every 10s, so a healthy link (even idle or
+// lossy) always delivers inbound bytes well within this window. Without this
+// watchdog smux only notices a dead peer after two 30s keepalive intervals
+// (~60s), which made recovery after a server restart take about a minute.
+const clientIdleTimeout = 35 * time.Second
+
+// livenessConn refreshes a read deadline before every Read once active is set
+// (i.e. after the TLS handshake, where the fixed handshake deadline applies).
+type livenessConn struct {
+	net.Conn
+	timeout time.Duration
+	active  atomic.Bool
+}
+
+func (c *livenessConn) Read(p []byte) (int, error) {
+	if c.active.Load() {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Read(p)
+}
+
 // dialOnce performs FakeTCP handshake -> KCP session -> TLS 1.3 handshake ->
 // smux client session. The returned cleanup closes all layers.
 func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
@@ -228,7 +252,7 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 	}
 	configureKCP(ks, c.cfg.MTU, c.cfg.KCPWindow)
 
-	tlsConn := tls.Client(ks, c.tlsConf)
+	tlsConn := tls.Client(&livenessConn{Conn: ks, timeout: clientIdleTimeout}, c.tlsConf)
 	_ = tlsConn.SetDeadline(time.Now().Add(authTimeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = ks.Close()
@@ -236,6 +260,8 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 		return nil, nil, fmt.Errorf("TLS handshake: %w", err)
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
+	lc := tlsConn.NetConn().(*livenessConn)
+	lc.active.Store(true)
 
 	sm, err := smux.Client(tlsConn, newSmuxConfig())
 	if err != nil {

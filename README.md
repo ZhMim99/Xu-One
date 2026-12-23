@@ -340,6 +340,7 @@ unshare -Urn sh -c '
 ### 超时与统计
 
 - 半开 FakeTCP peer 超时 6s；已建立 peer 空闲 60s 清理；KCP 会话未完成 TLS 1.3 握手 10s 超时（客户端握手超时同为 10s）；连接名额满时先关闭最老的未认证会话（等待其释放 <=1s），全部已认证才拒绝新会话。
+- 客户端活性看门狗：TLS 握手完成后，若连续 35s 收不到服务端任何字节（smux 两端每 10s 互发 keepalive NOP，正常链路不会触发），主动断开并重连，使服务端重启后的恢复时间从 smux 默认的 ~60s 缩短到 ~35–40s。
 - 两端每 5 秒日志新增字段：
   - 服务端：`rx_replay`、`rx_bad_auth`、`syn_ok`、`syn_evicted`、`syn_rejected`、`syn_auth_fail`、`bad_crypto`、`goroutines`、`heap_mb`（仍含 `rx_dropped`、`retrans/lost/fec_recovered/fec_errs`、`sessions=use/max`）。
   - 客户端：`rx_replay`、`rx_bad_auth`、`bad_crypto`、`goroutines`、`heap_mb`（仍含 `rx_dropped`、`retrans/lost/fec_recovered/fec_errs/srtt_ms/rto_ms`）。
