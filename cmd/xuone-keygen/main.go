@@ -30,8 +30,10 @@ func run() int {
 	maxSessions := flag.Int("max-sessions", tunnel.DefaultMaxSessions, "max concurrent KCP sessions")
 	fecData := flag.Int("fec-data", tunnel.DefaultFECData, "KCP FEC data shards written to both ends (use -fec-parity 0 to disable FEC)")
 	fecParity := flag.Int("fec-parity", tunnel.DefaultFECParity, "KCP FEC parity shards written to both ends")
-	kcpWindow := flag.Int("kcp-window", tunnel.DefaultKCPWindow, "KCP send/receive window in segments written to both ends")
-	txRate := flag.Int("tx-rate-kbps", 0, "server->client FakeTCP pacing in kbit/s written to the server config (0 = unlimited)")
+	kcpWindow := flag.Int("kcp-window", tunnel.DefaultKCPWindow, "legacy combined KCP window in segments (fallback when a split window is 0)")
+	kcpSendWindow := flag.Int("kcp-send-window", tunnel.DefaultKCPSendWindow, "KCP send window in segments written to both ends (bounds sender backlog)")
+	kcpRecvWindow := flag.Int("kcp-recv-window", tunnel.DefaultKCPRecvWindow, "KCP receive window in segments written to both ends")
+	txRate := flag.Int("tx-rate-kbps", 0, "server->client pacing in kbit/s written to the server config (0 = unlimited)")
 	force := flag.Bool("force", false, "regenerate certificates even if they already exist")
 	pskFlag := flag.String("psk", "", "base64 32-byte pre-shared key for KCP AEAD + SYN pre-auth (default: keep the existing psk in <dir>/config.json, otherwise generate a new one)")
 	flag.Parse()
@@ -153,8 +155,10 @@ func run() int {
 		MaxSessions: *maxSessions,
 		FECData:     *fecData,
 		FECParity:   *fecParity,
-		KCPWindow:   *kcpWindow,
-		TxRateKBps:  *txRate,
+		KCPWindow:     *kcpWindow,
+		KCPSendWindow: *kcpSendWindow,
+		KCPRecvWindow: *kcpRecvWindow,
+		TxRateKBps:    *txRate,
 		PSK:         psk,
 	}
 	if err := sc.Normalize(); err != nil {
@@ -180,7 +184,9 @@ func run() int {
 		MTU:         *mtu,
 		FECData:     *fecData,
 		FECParity:   *fecParity,
-		KCPWindow:   *kcpWindow,
+		KCPWindow:     *kcpWindow,
+		KCPSendWindow: *kcpSendWindow,
+		KCPRecvWindow: *kcpRecvWindow,
 		// Client->server pacing is left unlimited by default; the server-side
 		// tx_rate_kbps (downlink) is the one that matters for browsing/video.
 		TxRateKBps: 0,
@@ -203,7 +209,7 @@ func run() int {
 
 	fmt.Printf("server_listen=%s\n", cc.Server)
 	fmt.Printf("fec=%d/%d\n", sc.FECData, sc.FECParity)
-	fmt.Printf("kcp_window=%d\n", sc.KCPWindow)
+	fmt.Printf("kcp_window=%d kcp_send_window=%d kcp_recv_window=%d\n", sc.KCPWindow, sc.KCPSendWindow, sc.KCPRecvWindow)
 	fmt.Printf("tx_rate_kbps=%d\n", sc.TxRateKBps)
 	fmt.Printf("psk_configured=true (in config.json and bundle; keep it secret)\n")
 	fmt.Printf("server_cert_pin=%s\n", serverPin)

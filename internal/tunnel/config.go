@@ -31,9 +31,18 @@ const (
 	DefaultFECData   = 10
 	DefaultFECParity = 3
 
-	// DefaultKCPWindow is the KCP send/receive window in segments
-	// (1024 was the stage-2 default; 4096 tolerates a larger BDP).
+	// DefaultKCPWindow is the legacy KCP send/receive window in segments.
+	// New configs can set kcp_send_window and kcp_recv_window independently;
+	// either zero value falls back to kcp_window.
 	DefaultKCPWindow = 4096
+	// DefaultKCPSendWindow caps how many unacknowledged segments the sender
+	// may keep in flight. A smaller send window bounds the amount of data
+	// already committed to the single ordered KCP stream, so closing a bulk
+	// stream cannot leave megabytes ahead of the next stream's SYN.
+	DefaultKCPSendWindow = 1024
+	// DefaultKCPRecvWindow is the receiver's advertised KCP window; it should
+	// be large enough to cover the link BDP.
+	DefaultKCPRecvWindow = 4096
 )
 
 // normalizeFEC validates the FEC shard settings. Zero/zero means "not set in
@@ -70,6 +79,35 @@ func normalizeKCPWindow(w int) (int, error) {
 	return w, nil
 }
 
+// normalizeKCPWindows validates the legacy combined window plus the optional
+// split send/receive windows. Zero send/recv values fall back to kcp_window.
+func normalizeKCPWindows(kcpWindow, sendWindow, recvWindow int) (int, int, int, error) {
+	var err error
+	if kcpWindow, err = normalizeKCPWindow(kcpWindow); err != nil {
+		return 0, 0, 0, err
+	}
+	if sendWindow == 0 {
+		// Existing configs only have kcp_window (usually 4096). Give them the
+		// new smaller default send window automatically, while preserving an
+		// explicitly customized legacy kcp_window for both directions.
+		if kcpWindow == DefaultKCPWindow {
+			sendWindow = DefaultKCPSendWindow
+		} else {
+			sendWindow = kcpWindow
+		}
+	}
+	if recvWindow == 0 {
+		recvWindow = kcpWindow
+	}
+	if sendWindow < 16 || sendWindow > 65535 {
+		return 0, 0, 0, fmt.Errorf("config: kcp_send_window %d out of range 16..65535", sendWindow)
+	}
+	if recvWindow < 16 || recvWindow > 65535 {
+		return 0, 0, 0, fmt.Errorf("config: kcp_recv_window %d out of range 16..65535", recvWindow)
+	}
+	return kcpWindow, sendWindow, recvWindow, nil
+}
+
 // normalizeTxRate validates tx_rate_kbps (kilobits per second, 0 = unlimited).
 func normalizeTxRate(kbps int) (int, error) {
 	if kbps < 0 {
@@ -92,8 +130,10 @@ type ClientConfig struct {
 	MTU         int    `json:"mtu"`          // KCP MTU, default 1200
 	FECData     int    `json:"fec_data"`     // KCP FEC data shards, default 10 (parity 0 disables FEC)
 	FECParity   int    `json:"fec_parity"`   // KCP FEC parity shards, default 3
-	KCPWindow   int    `json:"kcp_window"`   // KCP send/receive window in segments, default 4096
-	TxRateKBps  int    `json:"tx_rate_kbps"` // client->server FakeTCP pacing in kbit/s, 0 = unlimited
+	KCPWindow     int    `json:"kcp_window"`                // legacy combined KCP window in segments, default 4096 (fallback for the two below)
+	KCPSendWindow int    `json:"kcp_send_window,omitempty"` // KCP send window in segments, 0 = use kcp_window; smaller values bound sender backlog
+	KCPRecvWindow int    `json:"kcp_recv_window,omitempty"` // KCP receive window in segments, 0 = use kcp_window
+	TxRateKBps    int    `json:"tx_rate_kbps"`              // client->server pacing in kbit/s, 0 = unlimited
 	PSK         string `json:"psk"`          // base64 32-byte pre-shared key (required; KCP AEAD + SYN pre-auth)
 }
 
@@ -125,7 +165,7 @@ func (c *ClientConfig) Normalize() error {
 	if c.FECData, c.FECParity, err = normalizeFEC(c.FECData, c.FECParity); err != nil {
 		return err
 	}
-	if c.KCPWindow, err = normalizeKCPWindow(c.KCPWindow); err != nil {
+	if c.KCPWindow, c.KCPSendWindow, c.KCPRecvWindow, err = normalizeKCPWindows(c.KCPWindow, c.KCPSendWindow, c.KCPRecvWindow); err != nil {
 		return err
 	}
 	if c.TxRateKBps, err = normalizeTxRate(c.TxRateKBps); err != nil {
@@ -177,8 +217,10 @@ type ServerConfig struct {
 	MaxSessions int    `json:"max_sessions"`  // concurrent KCP sessions, default 64
 	FECData     int    `json:"fec_data"`      // KCP FEC data shards, default 10 (must match the client; parity 0 disables FEC)
 	FECParity   int    `json:"fec_parity"`    // KCP FEC parity shards, default 3 (must match the client)
-	KCPWindow   int    `json:"kcp_window"`    // KCP send/receive window in segments, default 4096
-	TxRateKBps  int    `json:"tx_rate_kbps"`  // server->client FakeTCP pacing in kbit/s, 0 = unlimited
+	KCPWindow     int    `json:"kcp_window"`                // legacy combined KCP window in segments, default 4096 (fallback for the two below)
+	KCPSendWindow int    `json:"kcp_send_window,omitempty"` // KCP send window in segments, 0 = use kcp_window; smaller values bound sender backlog
+	KCPRecvWindow int    `json:"kcp_recv_window,omitempty"` // KCP receive window in segments, 0 = use kcp_window
+	TxRateKBps    int    `json:"tx_rate_kbps"`              // server->client pacing in kbit/s, 0 = unlimited
 	PSK         string `json:"psk"`           // base64 32-byte pre-shared key (required; KCP AEAD + SYN pre-auth)
 }
 
@@ -217,7 +259,7 @@ func (c *ServerConfig) Normalize() error {
 	if c.FECData, c.FECParity, err = normalizeFEC(c.FECData, c.FECParity); err != nil {
 		return err
 	}
-	if c.KCPWindow, err = normalizeKCPWindow(c.KCPWindow); err != nil {
+	if c.KCPWindow, c.KCPSendWindow, c.KCPRecvWindow, err = normalizeKCPWindows(c.KCPWindow, c.KCPSendWindow, c.KCPRecvWindow); err != nil {
 		return err
 	}
 	if c.TxRateKBps, err = normalizeTxRate(c.TxRateKBps); err != nil {

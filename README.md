@@ -65,11 +65,11 @@ Xu-One/
 | 层 | 内容 |
 |---|---|
 | 传输 | FakeTCP：真实 TCP 报文（SYN/SYN-ACK/ACK/PSH/ACK/FIN、选项 MSS=1440/SACK/时间戳/窗口缩放），由原始套接字（Linux）或 WinDivert（Windows）直接收发；内核 TCP 栈不参与 |
-| 可靠性 | KCP（`kcp-go v5.6.70`，stream 模式，MTU 1200，NoDelay(1,20,2,1)，窗口 4096/4096，**FEC 10 数据 + 3 校验**） |
+| 可靠性 | KCP（`kcp-go v5.6.70`，stream 模式，MTU 1200，NoDelay(1,20,2,1)，**发送窗口 1024 / 接收窗口 4096**（可分别配置，默认见 §8.4），**FEC 10 数据 + 3 校验**） |
 | KCP 加密 / 防重放 | **v0.3.0 起**：预共享密钥 `psk`（base64 的 32 字节随机数，两端一致）经 HKDF-SHA256 派生两把方向密钥（`client-to-server` / `server-to-client` 的 info 不同），用 `kcp.NewAEADCrypt` 的 XChaCha20-Poly1305（24 字节随机 nonce/包，16 字节 tag）；两端各自 Seal=出方向、Open=入方向，反射回发送端的包解不开。FakeTCP 层另有**有限窗口**的重复包缓存（最近 8192 个载荷的 SHA-256 前 16 字节，仅内存、重启丢失，只是缓解，不是安全边界） |
 | 握手状态管理 | **v0.3.0 起**：SYN 的 ISN 带无状态预认证（低 16 位 = 截断 HMAC-SHA256(synKey, 30s 时间窗 ‖ 高 16 位随机数)），校验失败不分配状态、不回包；peer 只有收到通过 AEAD 校验的载荷才转 `established`；半开超时 6s（FIFO，名额满时先淘汰最老的半开 peer，已建立的不淘汰），established 空闲 60s 清理；会话名额满时优先关闭未完成认证（10s 内未完成 TLS 握手）的会话 |
 | 认证 + 加密 | TLS 1.3（`MinVersion=TLS1.3`），双方各持一张自签 ECDSA P-256 证书（10 年）；服务端 `RequireAnyClientCert` + 校验客户端证书 SHA-256 pin；客户端 `InsecureSkipVerify` + `VerifyPeerCertificate` 校验服务端证书 SHA-256 pin（pin 即信任锚，来自 `xuone-keygen`） |
-| 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，MaxReceiveBuffer 4MB，MaxStreamBuffer 256KB（v0.3.1 起，防止关闭大流后旧数据阻塞新流，见 §8.3） |
+| 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，**MaxReceiveBuffer 16MB，MaxStreamBuffer 2MB**（v0.3.2 恢复大缓冲；关闭大流后的队头阻塞改由 KCP 发送窗口 1024 限制，见 §8.3/§8.4） |
 | 抗突发 | FakeTCP `inboxSize` 8192 个报文；可选 `tx_rate_kbps` 在 **KCP 之前**（TLS/smux 写入侧 `pacedConn` 令牌桶）按线路速率匀速限速，默认 0=不限；每 5 秒打印一次 KCP 重传/丢包/FEC 恢复与 `rx_dropped` |
 | 本地代理 | SOCKS5 无用户名密码（仅监听 `127.0.0.1:1080`），仅 CONNECT（TCP），不支持 UDP ASSOCIATE |
 | 服务端出口 | 服务端直接 `net.Dial` 目标，拒绝回环/私网/链路本地/组播/CGNAT/保留地址（SSRF 防护） |
@@ -329,12 +329,14 @@ stats ...
 |---|---|---|
 | `fec_data` | `10` | KCP FEC 数据分片数；与 `fec_parity` 同时为 0 视为未设置 → 用默认值 |
 | `fec_parity` | `3` | KCP FEC 校验分片数；设 0（且 `fec_data > 0`）显式关闭 FEC；`fec_data + fec_parity` 不能超过 256 |
-| `kcp_window` | `4096` | KCP 发送/接收窗口（报文数），范围 16..65535 |
+| `kcp_window` | `4096` | 兼容旧配置的合并窗口（报文数）；当 `kcp_send_window` / `kcp_recv_window` 未写时作为回退值（若 `kcp_window` 就是默认 4096，发送窗口回退到新的默认 1024） |
+| `kcp_send_window` | `1024` | **发送窗口**（报文数，16..65535），限制发送端未确认在途数据量，从而限制关闭旧流后排在 KCP 有序字节流里的残留数据。v0.3.2 新增 |
+| `kcp_recv_window` | `4096` | **接收窗口**（报文数，16..65535），接收端通告窗口，覆盖高 BDP 链路。v0.3.2 新增 |
 | `tx_rate_kbps` | `0` | 该端发送方向的匀速限速（kbit/s，0=不限）。换算：`bytes/s = tx_rate_kbps * 1000 / 8`，并按 KCP 头/AEAD/FEC 线损系数折算到应用层写入。看视频卡顿时优先在**服务端**设置（下行是瓶颈），建议设为实际线路带宽的 ~80%；客户端设置则限制上行了 |
 
 > ⚠ **两端 `fec_data` / `fec_parity` 必须一致**（kcp-go 不做 FEC 协商，不一致会解不开包）。`kcp_window` 两端可以不同，但建议一致。`tx_rate_kbps` 是各端独立的本端发送限速。
 
-`xuone-keygen` 对应参数：`-fec-data 10 -fec-parity 3 -kcp-window 4096 -tx-rate-kbps 0`（写入服务端 config.json 与客户端 bundle；客户端 bundle 的 `tx_rate_kbps` 固定 0，客户端如需限速手工改 client config.json）。
+`xuone-keygen` 对应参数：`-fec-data 10 -fec-parity 3 -kcp-window 4096 -kcp-send-window 1024 -kcp-recv-window 4096 -tx-rate-kbps 0`（写入服务端 config.json 与客户端 bundle；客户端 bundle 的 `tx_rate_kbps` 固定 0，客户端如需限速手工改 client config.json）。
 
 限速实现（v0.3.1 起）：限速点在 **KCP 之上**（`internal/tunnel/pacer.go` 的 `pacedConn`，包在 KCP session 与 TLS 之间），而不是 FakeTCP `WriteTo`。原因：在 `WriteTo` sleep 会阻塞 kcp-go 的 post-processing goroutine，导致 `chPostProcessing`（容量 2048）填满后 kcp-go 静默丢段并触发重传风暴。放在 KCP 之前后，smux/TLS 写入被匀速切成小批，KCP 每次只 flush 小窗口，不再把瓶颈队列一次性灌满。`faketcp.PacketConn.SetSendRate` 仍保留为非阻塞队列实现（单测覆盖），但隧道不再调用它。
 
@@ -419,6 +421,54 @@ Get-NetTCPConnection -OwningProcess (Get-Process xuone-client).Id        # 本�
 
 ---
 
+## 8.3 v0.3.1：seek 卡死修复（已由 v0.3.2 调整）
+
+v0.3.1 把 smux 默认缓冲降到 `MaxStreamBuffer=256KB`、`MaxReceiveBuffer=4MB`，并把 `tx_rate_kbps` 限速移到 KCP 之上的 `pacedConn`。这解决了 4Mbps/5% 丢包下拖动进度条卡死 15s 的问题，但在低延迟高带宽（AWS）线路上大缓冲被收得太小，明显变慢。v0.3.2 恢复大缓冲并改为用 KCP 发送窗口上限控制残留积压。
+
+## 8.4 v0.3.2：恢复大 smux 缓冲 + KCP 收发窗口分离
+
+### 改动
+
+1. **smux 缓冲恢复**：`MaxStreamBuffer=2MB`、`MaxReceiveBuffer=16MB`（与 v0.3.0 相同）。
+2. **KCP 发送/接收窗口分离配置**：新增 `kcp_send_window`（默认 **1024**）与 `kcp_recv_window`（默认 **4096**）；`configureKCP` 调用 `SetWindowSize(send, recv)`。旧配置只写 `kcp_window` 时仍兼容：若为默认 4096，发送窗口自动取新的 1024；若显式设置为其他值（如 512/8192），两端窗口都回退到该值。`xuone-keygen` 新增 `-kcp-send-window`、`-kcp-recv-window`。
+3. **思路**：smux 仍保留 2MB/16MB 的大接收窗口以跑满高 BDP 链路；但 smux 跑在 KCP 单一有序字节流上，服务端写满一个发送窗口（1024 段 ≈ 1.2MB）后 `kcp-go` 的 `WriteBuffers` 阻塞，进而阻塞 TLS/smux 写入。这样关闭旧视频流后，排在 KCP 流里位于新流 ReplyOK 之前的数据被限制在一个发送窗口量级，而不是旧的约 8MB。实测发送窗口 1536 在 20Mbps/200ms/5% 档位 seek 会退化到 3.67s，故默认 1024；512 在 100Mbps/50ms 档位吞吐掉到约 51Mbps，故不选。
+4. **不采用**：没有改 KCP `NoDelay`（仍为 `1,20,2,1`），没有启用 `nc=0` 拥塞控制（此前实测 5% 丢包下吞吐崩到 30–45KB/s）。
+
+### 测试（`stall_linux_test.go` + `throughput_linux_test.go`）
+
+- `TestBulkDownloadSeekNewConnection`：4 条并发下载流打满 8s → 全部关闭模拟拖动进度条 → 立即新建 SOCKS5 连接，断言 **<3s** 成功（v0.3.2 已把阈值从 5s 收紧到 3s）。
+- `TestThroughputDownload`（新增，不是旧 bench 的 256KB 信用限速版）：服务端目标无限速写，客户端通过 SOCKS5 持续读 N 秒，按 `bytes * 8 / elapsed` 统计单流下行吞吐；用于同条件对比不同版本。
+
+在 AWS 服务器（Debian 13，kernel 6.12，2 vCPU）独立 `unshare -n` netns 中，仅对 FakeTCP 端口施加 netem（`prio` + `u32` 过滤，`limit 100000`）：
+
+```bash
+# Debian，root；FakeTCP 测试端口 34131（seek）/ 34121（吞吐）
+unshare -n sh -c '
+  ip link set lo up
+  tc qdisc add dev lo root handle 1: prio bands 3
+  tc qdisc add dev lo parent 1:3 handle 30: netem limit 100000 delay 25ms loss 0.1% rate 100mbit
+  tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip dport 34121 0xffff flowid 1:3
+  tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip sport 34121 0xffff flowid 1:3
+  # 20Mbps/RTT200/5%：delay 100ms loss 5% rate 20mbit limit 50000
+  cd /tmp/xu-repro
+  XU_TP_SECONDS=6 XU_TP_RUNS=3 XU_TP_WARMUP=1 ./tunnel.test -test.run TestThroughputDownload -test.v
+  XU_STALL_SATURATE_MS=8000 XU_STALL_PAUSE_MS=4000 ./tunnel.test -test.run TestBulkDownloadSeekNewConnection -test.v
+'
+# 撤销：退出 netns 自动清除；同一 netns 内撤销用 tc qdisc del dev lo root
+```
+
+实测（2026-12-23，AWS MY V6，3 次中位数；v0.3.0 与 v0.3.2 用同一份测试代码、同一 netem 条件）：
+
+| 档位 | v0.3.0 吞吐中位数 | v0.3.2 吞吐中位数 | 比例 | v0.3.2 seek 新连接 |
+|---|---|---|---|---|
+| RTT 50ms / 丢包 0.1% / 100Mbps | 55.64 Mbps | 59.14 Mbps | 106.3% | **176ms** |
+| RTT 200ms / 丢包 5% / 20Mbps | 9.07 Mbps | 8.45 Mbps | 93.2% | **913ms** |
+
+- 验收线：吞吐 ≥ v0.3.0 的 90%（两档分别 ≥50.08 / ≥8.16 Mbps）且大流量拖动后新连接 <3s；两档同时通过。
+- 说明：20Mbps/5% 丢包档位本身波动较大（v0.3.0 三次 6.92–9.64 Mbps，v0.3.2 三次 8.35–10.04 Mbps；多次混合运行中 v0.3.2 整体不低于 v0.3.0）。未在真实 AWS 公网浏览器/YouTube 上实测。
+
+---
+
 ## 9. 常见错误排查
 
 | 现象 | 可能原因 | 验证方法 | 处理 |
@@ -477,6 +527,13 @@ Get-NetTCPConnection -OwningProcess (Get-Process xuone-client).Id        # 本�
 
   说明：vm 内核无 `sch_netem` 模块，无法运行 README §8.2 的延迟档位；以上为 1 vCPU loopback 数字，只用于改动前后同条件对比，不代表真实线路带宽。另：在 loopback 上对 OUTPUT 链 DROP 会让 `sendto` 返回 `EPERM`（内核把本地发出的包被 OUTPUT 丢弃报告给发送方），导致 KCP 写入失败连接卡死——这是测试手段的假象，不是代码缺陷；丢包模拟必须放在 INPUT 链（或真实 netem/真实线路）。
 - 公网 IPv6 两端升级到 v0.3.0 后的端到端验证见 §12 阶段 5 记录。
+
+**v0.3.2 已验证（2026-12-23，AWS MY V6 Debian 13 kernel 6.12 实际运行）：**
+
+- Windows x64 Go 1.24.3：`go build ./...`、`go test ./...` 通过（含新增 `TestKCPSplitWindows`）。
+- AWS 独立 netns 内完整 Linux tunnel 测试套件全部通过（含 `TestBulkDownloadSeekNewConnection` 无 netem 3.16s、IPv4/IPv6、洪水、错误 PSK、服务端重启重连）。
+- netem 两档吞吐 + seek 对比见 §8.4：100Mbps/50ms/0.1% 为 59.14Mbps vs v0.3.0 55.64Mbps（106.3%），seek 176ms；20Mbps/200ms/5% 为 8.45Mbps vs 9.07Mbps（93.2%），seek 913ms；均满足 ≥90% 吞吐且 seek <3s。
+- 发送窗口 1536 实测在 20Mbps/200ms/5% 档位 seek 3.67s（失败），512 在 100Mbps 档位吞吐约 51Mbps（余量不足），确认默认 1024。
 
 **未验证 / 需要你确认：**
 

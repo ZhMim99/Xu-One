@@ -74,8 +74,8 @@ func (c *Client) Run(ctx context.Context) error {
 		return fmt.Errorf("listen SOCKS5 on %s: %w", c.cfg.SocksListen, err)
 	}
 	defer ln.Close()
-	c.logger.Printf("SOCKS5 proxy listening on %s -> tunnel to %s (FakeTCP+SYN-HMAC, KCP XChaCha20-Poly1305 fec=%d/%d window=%d mtu=%d tx_rate=%dkbps)",
-		ln.Addr(), c.cfg.Server, c.cfg.FECData, c.cfg.FECParity, c.cfg.KCPWindow, c.cfg.MTU, c.cfg.TxRateKBps)
+	c.logger.Printf("SOCKS5 proxy listening on %s -> tunnel to %s (FakeTCP+SYN-HMAC, KCP XChaCha20-Poly1305 fec=%d/%d kcp_send=%d kcp_recv=%d mtu=%d tx_rate=%dkbps)",
+		ln.Addr(), c.cfg.Server, c.cfg.FECData, c.cfg.FECParity, c.cfg.KCPSendWindow, c.cfg.KCPRecvWindow, c.cfg.MTU, c.cfg.TxRateKBps)
 
 	go func() {
 		<-ctx.Done()
@@ -262,7 +262,7 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 		_ = pc.Close()
 		return nil, nil, fmt.Errorf("kcp session: %w", err)
 	}
-	configureKCP(ks, c.cfg.MTU, c.cfg.KCPWindow)
+	configureKCP(ks, c.cfg.MTU, c.cfg.KCPSendWindow, c.cfg.KCPRecvWindow)
 
 	// Pace before KCP (not in FakeTCP WriteTo) so kcp-go's post-processing
 	// goroutine never blocks on the rate schedule; see pacedConn.

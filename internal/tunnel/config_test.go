@@ -13,8 +13,9 @@ func TestFECNormalizeDefaults(t *testing.T) {
 	if c.FECData != DefaultFECData || c.FECParity != DefaultFECParity {
 		t.Fatalf("fec = %d/%d, want %d/%d", c.FECData, c.FECParity, DefaultFECData, DefaultFECParity)
 	}
-	if c.KCPWindow != DefaultKCPWindow {
-		t.Fatalf("window = %d, want %d", c.KCPWindow, DefaultKCPWindow)
+	if c.KCPWindow != DefaultKCPWindow || c.KCPSendWindow != DefaultKCPSendWindow || c.KCPRecvWindow != DefaultKCPRecvWindow {
+		t.Fatalf("windows = %d/%d/%d, want %d/%d/%d", c.KCPWindow, c.KCPSendWindow, c.KCPRecvWindow,
+			DefaultKCPWindow, DefaultKCPSendWindow, DefaultKCPRecvWindow)
 	}
 	if c.TxRateKBps != 0 {
 		t.Fatalf("tx_rate = %d, want 0", c.TxRateKBps)
@@ -75,6 +76,40 @@ func TestKCPWindowAndRateValidate(t *testing.T) {
 	}
 	if got.FECData != 8 || got.FECParity != 2 || got.KCPWindow != 8192 || got.TxRateKBps != 20000 || got.PSK != testPSK {
 		t.Fatalf("roundtrip lost new fields: %+v", got)
+	}
+	// Legacy kcp_window without split fields still drives both directions when
+	// it is not the default value.
+	if got.KCPSendWindow != 8192 || got.KCPRecvWindow != 8192 {
+		t.Fatalf("legacy fallback windows = send %d recv %d, want 8192/8192", got.KCPSendWindow, got.KCPRecvWindow)
+	}
+}
+
+func TestKCPSplitWindows(t *testing.T) {
+	c := ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", PSK: testPSK,
+		KCPSendWindow: 512, KCPRecvWindow: 8192}
+	if err := c.Normalize(); err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if c.KCPSendWindow != 512 || c.KCPRecvWindow != 8192 || c.KCPWindow != DefaultKCPWindow {
+		t.Fatalf("split windows = send %d recv %d legacy %d", c.KCPSendWindow, c.KCPRecvWindow, c.KCPWindow)
+	}
+	bundle, err := c.EncodeBundle()
+	if err != nil {
+		t.Fatalf("EncodeBundle: %v", err)
+	}
+	got, err := DecodeBundle(bundle)
+	if err != nil {
+		t.Fatalf("DecodeBundle: %v", err)
+	}
+	if got.KCPSendWindow != 512 || got.KCPRecvWindow != 8192 {
+		t.Fatalf("bundle lost split windows: send %d recv %d", got.KCPSendWindow, got.KCPRecvWindow)
+	}
+	for _, tc := range []struct{ send, recv int }{{15, 4096}, {1024, 15}, {1024, 70000}} {
+		s := ServerConfig{Listen: "127.0.0.1", CertFile: "c", KeyFile: "k", ClientPin: "p", PSK: testPSK,
+			KCPSendWindow: tc.send, KCPRecvWindow: tc.recv}
+		if err := s.Normalize(); err == nil {
+			t.Fatalf("expected error for send=%d recv=%d", tc.send, tc.recv)
+		}
 	}
 }
 

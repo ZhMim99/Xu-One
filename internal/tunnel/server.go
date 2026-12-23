@@ -20,13 +20,16 @@ import (
 
 // configureKCP applies the Xu-One KCP parameters. Both client and server must
 // run in stream mode with matching MTU, window and FEC settings.
-func configureKCP(sess *kcp.UDPSession, mtu, window int) {
-	if window <= 0 {
-		window = DefaultKCPWindow
+func configureKCP(sess *kcp.UDPSession, mtu, sendWindow, recvWindow int) {
+	if sendWindow <= 0 {
+		sendWindow = DefaultKCPWindow
+	}
+	if recvWindow <= 0 {
+		recvWindow = DefaultKCPWindow
 	}
 	sess.SetStreamMode(true)
 	sess.SetNoDelay(1, 20, 2, 1) // nodelay=1, 20ms interval, fast resend x2, no congestion control
-	sess.SetWindowSize(window, window)
+	sess.SetWindowSize(sendWindow, recvWindow)
 	sess.SetACKNoDelay(false)
 	if !sess.SetMtu(mtu) {
 		sess.SetMtu(DefaultMTU)
@@ -37,22 +40,19 @@ func configureKCP(sess *kcp.UDPSession, mtu, window int) {
 // 2 has per-stream receive windows, which keeps one large download from
 // starving interactive streams. Keep-alives detect a dead tunnel within ~30s.
 //
-// Stream/session buffers are deliberately bounded: smux runs over a single
-// ordered KCP byte stream, so anything the server has already committed to
-// smux is ahead of every later stream's SYN/ReplyOK in that stream. With
-// 2 MiB per stream (and 16 MiB per session), closing a saturated video stream
-// during a seek left several MiB of dead bytes queued ahead of the next
-// connection, stalling it for 15s+ on a lossy link. 256 KiB/stream and 4 MiB
-// total keep the head-of-line stall to a fraction of a second while still
-// covering the bandwidth-delay product of a ~10 Mbps, 250 ms link.
+// Large stream/session buffers keep high-BDP links full (16 MiB session,
+// 2 MiB per stream). Head-of-line blocking of a closed bulk stream is instead
+// bounded by the KCP send window (see kcp_send_window): smux/TLS writes block
+// once KCP has that many unacknowledged segments, so at most one send window
+// of old bytes can sit ahead of a new stream's SYN in the KCP byte stream.
 func newSmuxConfig() *smux.Config {
 	c := smux.DefaultConfig()
 	c.Version = 2
 	c.KeepAliveInterval = 10 * time.Second
 	c.KeepAliveTimeout = 30 * time.Second
 	c.MaxFrameSize = 32768
-	c.MaxReceiveBuffer = 4 << 20
-	c.MaxStreamBuffer = 256 << 10
+	c.MaxReceiveBuffer = 16 << 20
+	c.MaxStreamBuffer = 2 << 20
 	return c
 }
 
@@ -141,8 +141,8 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	defer ln.Close()
 
-	s.logger.Printf("listening on %s (FakeTCP+SYN-HMAC, KCP stream mode XChaCha20-Poly1305 fec=%d/%d window=%d mtu=%d, TLS 1.3 mutual pinning, smux v2, tx_rate=%dkbps, auth_timeout=%s)",
-		pc.LocalAddr(), s.cfg.FECData, s.cfg.FECParity, s.cfg.KCPWindow, s.cfg.MTU, s.cfg.TxRateKBps, authTimeout)
+	s.logger.Printf("listening on %s (FakeTCP+SYN-HMAC, KCP stream mode XChaCha20-Poly1305 fec=%d/%d kcp_send=%d kcp_recv=%d mtu=%d, TLS 1.3 mutual pinning, smux v2, tx_rate=%dkbps, auth_timeout=%s)",
+		pc.LocalAddr(), s.cfg.FECData, s.cfg.FECParity, s.cfg.KCPSendWindow, s.cfg.KCPRecvWindow, s.cfg.MTU, s.cfg.TxRateKBps, authTimeout)
 	stop := make(chan struct{})
 	go func() {
 		select {
@@ -196,7 +196,7 @@ func (s *Server) statsLoop(ctx context.Context, pc *faketcp.PacketConn) {
 }
 
 func (s *Server) handleSession(kc *kcp.UDPSession) {
-	configureKCP(kc, s.cfg.MTU, s.cfg.KCPWindow)
+	configureKCP(kc, s.cfg.MTU, s.cfg.KCPSendWindow, s.cfg.KCPRecvWindow)
 	defer s.slots.release(kc)
 	defer kc.Close()
 	remote := kc.RemoteAddr().String()

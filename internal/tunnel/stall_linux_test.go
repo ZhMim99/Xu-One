@@ -24,7 +24,7 @@ import (
 // TestBulkDownloadSeekNewConnection covers the "video seek stalls the tunnel"
 // regression: several bulk download streams saturate a lossy, rate-limited
 // path, then all old streams are closed (browser seek) and a new SOCKS5
-// CONNECT must complete within a few seconds.
+// CONNECT must complete within 3 seconds while the smux/KCP buffers stay large.
 //
 // Run the netem-shaped version inside an isolated netns (FakeTCP port 34131):
 //
@@ -48,6 +48,8 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 	feat := envInt("XU_STALL_FEC_DATA", DefaultFECData)
 	fecp := envInt("XU_STALL_FEC_PARITY", DefaultFECParity)
 	window := envInt("XU_STALL_WINDOW", DefaultKCPWindow)
+	sendWin := envInt("XU_STALL_SENDWIN", 0)
+	recvWin := envInt("XU_STALL_RECVWIN", 0)
 
 	logger := log.New(testLogger{t}, "", log.Lmicroseconds)
 	bt := startBulkTarget(t, targetRate)
@@ -107,8 +109,10 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 		MaxSessions: 8,
 		FECData:     feat,
 		FECParity:   fecp,
-		KCPWindow:   window,
-		TxRateKBps:  serverTxRate,
+		KCPWindow:     window,
+		KCPSendWindow: sendWin,
+		KCPRecvWindow: recvWin,
+		TxRateKBps:    serverTxRate,
 		PSK:         testPSK,
 	}, logger)
 	if err != nil {
@@ -134,8 +138,10 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 		MTU:         DefaultMTU,
 		FECData:     feat,
 		FECParity:   fecp,
-		KCPWindow:   window,
-		TxRateKBps:  clientTxRate,
+		KCPWindow:     window,
+		KCPSendWindow: sendWin,
+		KCPRecvWindow: recvWin,
+		TxRateKBps:    clientTxRate,
 		PSK:         testPSK,
 	}, logger)
 	if err != nil {
@@ -169,8 +175,8 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	t.Logf("tunnel up: baseline_new_conn=%s window=%d fec=%d/%d server_tx_rate=%d client_tx_rate=%d",
-		baseLat.Round(time.Millisecond), window, feat, fecp, serverTxRate, clientTxRate)
+	t.Logf("tunnel up: baseline_new_conn=%s send_win=%d recv_win=%d fec=%d/%d server_tx_rate=%d client_tx_rate=%d",
+		baseLat.Round(time.Millisecond), cli.cfg.KCPSendWindow, cli.cfg.KCPRecvWindow, feat, fecp, serverTxRate, clientTxRate)
 
 	// 1s monitor of what is flowing through the tunnel.
 	monStop := make(chan struct{})
@@ -270,8 +276,8 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 	} else {
 		_ = newC.Close()
 	}
-	if newLat > 5*time.Second {
-		t.Errorf("new connection after seek took %s, want < 5s", newLat.Round(time.Millisecond))
+	if newLat > 3*time.Second {
+		t.Errorf("new connection after seek took %s, want < 3s", newLat.Round(time.Millisecond))
 	}
 
 	// 4) "Stop playback for a few seconds": no active streams, then retry.
