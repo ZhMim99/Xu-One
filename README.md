@@ -412,6 +412,21 @@ Get-NetTCPConnection -OwningProcess (Get-Process xuone-client).Id        # 本�
 - Windows 11 x64 真机（管理员，经公网 IPv6）：`xuone-client.exe -check` 通过（FakeTCP 握手 + TLS 1.3 双向 pin + smux，约 0.7–0.9s）；`install-client.ps1` 从 GitHub Release 一键安装成功（计划任务 `XuOneClient` SYSTEM 运行、`xu-one-clash.yaml` 生成、`/128` 持久化路由经默认网关）；经 `socks5h://127.0.0.1:1080`：google generate_204 = 204、api64.ipify.org 显示服务器 IPv6、api.ipify.org（IPv4-only，DNS64）= 200 / 103.190.178.253、cloudflare/github/baidu = 200；`-Uninstall` 能干净移除任务、进程、活动与持久路由。
 - **WinDivert 路径**：IPv6 过滤器/发包/收包/校验和已在真机实测通过。IPv4 路径（`ip and tcp and ip.SrcAddr == ...`）仍未在 Windows 真机实测。
 
+**v0.3.0 已验证（2026-12-23 实际运行）：**
+
+- Windows x64 + Go 1.24.3：`go build ./...`、`go vet ./...` 通过；`internal/faketcp` 与 `internal/tunnel` 纯单测（PSK 必填、XChaCha20-Poly1305 双向独立密钥解密交叉验证、payload verifier、SYN-HMAC 窗口 ±30s、sessionSlots 淘汰逻辑）通过。
+- Linux 6.6 命名空间内（`unshare -Urn`，Go 1.24.3）：`go test ./internal/faketcp/ ./internal/tunnel/ -count=1` 全通过，含 `TestFloodForgedSynStateless`、`TestSynThenGarbageNoEstablish`、`TestFloodWhileLegitConnects`、`TestFullEstablishedRejectsNewSyn`、`TestRetransmittedSynDoesNotExtendHalfOpen`、`TestEstablishedPeerResetOnNewSyn`、`TestReplayFromEstablishedDropped`、`TestSweepIdleEstablished`、`TestTunnelFloodLegitClientConnects`、`TestTunnelWrongPSK`、`TestTunnelReconnectAfterServerRestart`（实测 37.5s 恢复，测试 deadline 50s）。
+- 吞吐对比（Linux 6.6 命名空间，loopback + `iptables -A INPUT -p tcp --dport 34120 -m statistic --mode random --probability P -j DROP`，16 MiB × 3 次 / 轮，单流 bench）：
+
+  | 丢包率 | v0.2.0 中位数 MB/s | v0.3.0 中位数 MB/s | 说明 |
+  |---|---|---|---|
+  | 0% | ≈19.8 | ≈21.2 | 在噪声范围内 |
+  | 5% | ≈19.0 | ≈19.0 | 持平 |
+  | 10% | ≈16.8 | ≈14.3 | 约 -15%，CPU 时间反而更低，vm 单核噪声大，未定位到确定机制 |
+
+  说明：vm 内核无 `sch_netem` 模块，无法运行 README §8.2 的延迟档位；以上为 1 vCPU loopback 数字，只用于改动前后同条件对比，不代表真实线路带宽。另：在 loopback 上对 OUTPUT 链 DROP 会让 `sendto` 返回 `EPERM`（内核把本地发出的包被 OUTPUT 丢弃报告给发送方），导致 KCP 写入失败连接卡死——这是测试手段的假象，不是代码缺陷；丢包模拟必须放在 INPUT 链（或真实 netem/真实线路）。
+- 公网 IPv6 两端升级到 v0.3.0 后的端到端验证见 §12 阶段 5 记录。
+
 **未验证 / 需要你确认：**
 
 - Windows 客户端 IPv4 服务器路径（当前部署的服务器是 IPv6，未覆盖）。
