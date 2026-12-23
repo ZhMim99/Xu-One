@@ -143,7 +143,7 @@ ok  	github.com/ZhMim99/Xu-One/internal/tunnel	15.686s
 ```bash
 # Debian，root
 curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/install-server.sh -o /tmp/install-server.sh
-bash /tmp/install-server.sh --listen 2407:d840:21:114:514::60 --port 4000
+bash /tmp/install-server.sh --listen <SERVER_IPV6> --port 4000
 ```
 
 不传 `--listen` 时自动挑选第一个全局单播地址（优先 IPv6）。首次安装会：安装二进制到 `/usr/local/bin`，在 `/etc/xu-one/` 生成证书/配置/bundle，注册 `xu-one-firewall.service`（iptables/ip6tables 丢弃内核在 4000 端口发出的 RST）与 `xu-one.service`，并打印 Windows 一键安装命令。
@@ -158,13 +158,13 @@ New-Item -ItemType Directory -Force dist | Out-Null
 go build -trimpath -ldflags "-s -w" -o dist\xuone-server-linux-amd64 .\cmd\xuone-server
 go build -trimpath -ldflags "-s -w" -o dist\xuone-keygen-linux-amd64 .\cmd\xuone-keygen
 Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
-scp dist\xuone-server-linux-amd64 dist\xuone-keygen-linux-amd64 scripts\install-server.sh "root@[2407:d840:21:114:514::60]:/tmp/"
+scp dist\xuone-server-linux-amd64 dist\xuone-keygen-linux-amd64 scripts\install-server.sh "root@[<SERVER_IPV6>]:/tmp/"
 ```
 
 ```bash
 # Debian，root
 mkdir -p /tmp/xu-bin && mv /tmp/xuone-server-linux-amd64 /tmp/xu-bin/xuone-server-linux-amd64 && mv /tmp/xuone-keygen-linux-amd64 /tmp/xu-bin/xuone-keygen-linux-amd64
-bash /tmp/install-server.sh --binary-dir /tmp/xu-bin --listen 2407:d840:21:114:514::60 --port 4000
+bash /tmp/install-server.sh --binary-dir /tmp/xu-bin --listen <SERVER_IPV6> --port 4000
 ```
 
 ### 6.3 安装后检查（Debian，root）
@@ -246,7 +246,7 @@ netsh interface ipv6 delete route prefix=<server>/128 interface=<ifIndex> store=
 服务端（`journalctl -u xu-one -f`）：
 
 ```
-listening on [2407:d840:21:114:514::60]:4000 ...
+listening on [<SERVER_IPV6>]:4000 ...
 session ... connected
 stats ...
 ```
@@ -291,7 +291,7 @@ stats ...
 - `internal/tunnel` 纯单测（bundle 编解码、目标地址编码、mTLS 双向 pin 含错误 pin 拒绝）在 Windows 通过。
 - Linux 6.6 命名空间内（`unshare -Urn`，Go 1.24.3）：`internal/faketcp` 回环 echo 测试（IPv4）通过；`internal/tunnel` 的 SOCKS5 → FakeTCP（127.0.0.1 与 ::1）→ KCP → TLS 1.3 → smux → 目标 echo 端到端测试通过（IPv4 与 IPv6 均通过）。
 - GitHub Actions `release` 工作流：v0.1.0 构建成功并发布 7 个 Release 资产（linux amd64/arm64 × server/keygen/client + `XuOne-client-windows-amd64.zip`）。
-- 服务端 SGLite6（Debian 11 x86_64，kernel 5.10.0-11-cloud-amd64，IPv6-only + DNS64/NAT64）：`install-server.sh --binary-dir` 安装成功；`xu-one.service` / `xu-one-firewall.service` active；journal 显示 `listening on [2407:d840:21:114:514::60]:4000`、`session [...] up`；ip6tables/iptables OUTPUT RST-drop 规则生效。
+- 服务端 SGLite6（Debian 11 x86_64，kernel 5.10.0-11-cloud-amd64，IPv6-only + DNS64/NAT64）：`install-server.sh --binary-dir` 安装成功；`xu-one.service` / `xu-one-firewall.service` active；journal 显示 `listening on [<SERVER_IPV6>]:4000`、`session [...] up`；ip6tables/iptables OUTPUT RST-drop 规则生效。
 - Windows 11 x64 真机（管理员，经公网 IPv6）：`xuone-client.exe -check` 通过（FakeTCP 握手 + TLS 1.3 双向 pin + smux，约 0.7–0.9s）；`install-client.ps1` 从 GitHub Release 一键安装成功（计划任务 `XuOneClient` SYSTEM 运行、`xu-one-clash.yaml` 生成、`/128` 持久化路由经默认网关）；经 `socks5h://127.0.0.1:1080`：google generate_204 = 204、api64.ipify.org 显示服务器 IPv6、api.ipify.org（IPv4-only，DNS64）= 200 / 103.190.178.253、cloudflare/github/baidu = 200；`-Uninstall` 能干净移除任务、进程、活动与持久路由。
 - **WinDivert 路径**：IPv6 过滤器/发包/收包/校验和已在真机实测通过。IPv4 路径（`ip and tcp and ip.SrcAddr == ...`）仍未在 Windows 真机实测。
 
