@@ -77,6 +77,7 @@ jobs:
           cp scripts/xuone-clash.yaml dist/pkg/xu-one-clash.yaml
           cp scripts/README-client.txt dist/pkg/README-client.txt
           cp scripts/install-client.ps1 dist/pkg/install-client.ps1
+          cp scripts/add-node.ps1 dist/pkg/add-node.ps1
           (cd dist/pkg && zip -q -r ../XuOne-client-windows-amd64.zip .)
           ls -l dist
       - uses: actions/upload-artifact@v4
@@ -88,6 +89,9 @@ jobs:
     needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -97,7 +101,31 @@ jobs:
           mkdir -p release
           find artifacts -type f -exec cp {} release/ \;
           ls -l release
+      - name: prepare release notes
+        id: notes
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          src="docs/releases/${tag}.md"
+          if [ -f "$src" ]; then
+            prev=$(git tag --sort=-version:refname | grep -v "^${tag}$" | head -n1 || true)
+            {
+              cat "$src"
+              echo
+              if [ -n "$prev" ]; then
+                echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${tag}"
+              fi
+            } > /tmp/release-body.md
+            echo "body_path=/tmp/release-body.md" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
+        if: steps.notes.outputs.body_path != ''
+        with:
+          body_path: ${{ steps.notes.outputs.body_path }}
+          files: release/*
+          fail_on_unmatched_files: true
+      - uses: softprops/action-gh-release@v2
+        if: steps.notes.outputs.body_path == ''
         with:
           generate_release_notes: true
           files: release/*

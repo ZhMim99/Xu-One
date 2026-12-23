@@ -254,6 +254,42 @@ Remove-NetRoute -AddressFamily IPv6 -DestinationPrefix "<server>/128" -Confirm:$
 netsh interface ipv6 delete route prefix=<server>/128 interface=<ifIndex> store=persistent        # 撤销持久化直连路由
 ```
 
+### 7.3 多节点（另一台服务器 + 本地增加节点）
+
+每个节点 = 一台独立服务器（各自有自己的证书/PSK/bundle）+ 本机一个独立的 `xuone-client` 实例（各自监听不同的 `127.0.0.1:<port>`）。
+
+1. 在第二台服务器上安装（Debian，root）：
+   ```bash
+   # 在线（能访问 github.com）
+   curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/install-server.sh -o install-server.sh
+   bash install-server.sh --version v0.3.0 --listen <第二台服务器公网IP> --port 4000
+   # 或离线：把 release 的 xuone-server-linux-amd64 / xuone-keygen-linux-amd64 传到服务器某目录后
+   # bash install-server.sh --version v0.3.0 --binary-dir /path/to/dir --listen <IP> --port 4000
+   bash install-server.sh --bundle   # 重新打印这台服务器的客户端 bundle
+   ```
+   安全组 / 云防火墙需放行该服务器的 TCP **和** UDP 4000 端口（脚本会在本机 iptables/ip6tables 放行，云侧需自己放行；`--no-firewall` 可跳过本机规则）。
+2. 在已装好主客户端的 Windows 上（管理员 PowerShell）添加节点：
+   ```powershell
+   # add-node.ps1 随 release zip 一起发布，也可从仓库下载
+   irm https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/add-node.ps1 -OutFile $env:TEMP\add-node.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\add-node.ps1 `
+     -Bundle "<第二台服务器的 BUNDLE>" -Name "Xu-One-2" -SocksPort 1081 `
+     -InstallDir "C:\Program Files\XuOne-2" -TaskName "XuOneClient2"
+   ```
+   脚本会：从主安装目录复制客户端文件和 WinDivert 到新目录；写独立 `config.json`（`socks_listen=127.0.0.1:1081`）；为第二台服务器加持久 `/128` 或 `/32` 直连路由；注册独立开机任务；把节点登记到 `C:\Program Files\XuOne\nodes.json`；并重写 `C:\Program Files\XuOne\xu-one-clash.yaml`（`proxies` 里同时有 `Xu-One` 和 `Xu-One-2`，`Proxy` 组可选其一）；最后启动并 `-check`。
+3. 回到 FlClash：重新导入/更新 `C:\Program Files\XuOne\xu-one-clash.yaml`（或在配置页重载），在 **Proxy** 组里切换 `Xu-One` / `Xu-One-2`。更多节点重复第 2 步（换 `-Name`、`-SocksPort` 如 1082、`-InstallDir`、`-TaskName` 如 `XuOneClient3`）。
+4. 验证第二节点：`curl.exe -x socks5h://127.0.0.1:1081 -m 15 https://api.ipify.org`；如需手动重跑检查：`& "C:\Program Files\XuOne-2\xuone-client.exe" -check -config "C:\Program Files\XuOne-2\config.json"`。
+
+删除某个附加节点（Windows，管理员 PowerShell）：
+```powershell
+schtasks /End /TN XuOneClient2 ; schtasks /Delete /TN XuOneClient2 /F
+Remove-Item "C:\Program Files\XuOne-2" -Recurse -Force
+# 编辑 C:\Program Files\XuOne\nodes.json 删掉对应项，再运行一次 add-node.ps1（或手动从 xu-one-clash.yaml 删掉该 proxy 与组内引用）
+# 如确认不再用该服务器，撤销其直连路由：
+netsh interface ipv6 delete route prefix=<第二台服务器IP>/128 interface=<ifIndex> store=persistent
+netsh interface ipv4 delete route prefix=<第二台服务器IP>/32 interface=<ifIndex> store=persistent
+```
+
 ---
 
 ## 8. 预期输出
@@ -437,6 +473,8 @@ Get-NetTCPConnection -OwningProcess (Get-Process xuone-client).Id        # 本�
 ---
 
 ## 12. 开发阶段记录
+
+> 每个版本的完整更新说明在 GitHub Releases 页面（源文件 `docs/releases/<tag>.md`，打 tag 时由 `.github/workflows/release.yml` 自动写入 Release 正文和下方 Full Changelog 链接），本文件只做开发阶段速览。
 
 - 阶段 1：FakeTCP 传输层（Linux raw socket 服务端 + Windows WinDivert 客户端 + 回环测试）。
 - 阶段 2+3：KCP + smux + TLS 1.3 双向 pin + SOCKS5 本机代理 + 服务端 SSRF 防护（本仓库当前状态）。
