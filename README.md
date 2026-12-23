@@ -39,7 +39,8 @@ Xu-One/
 │       └── loopback_linux_test.go    # 端到端回环测试（IPv4 + IPv6，需要 CAP_NET_RAW）
 ├── scripts/
 │   ├── install-server.sh             # 服务端一键安装 / 卸载 / 打印 bundle
-│   ├── install-client.ps1            # Windows 一键安装 / 卸载（管理员 PowerShell）
+│   ├── install-client.ps1            # Windows 一键安装 / 卸载（管理员 PowerShell，UTF-8 with BOM）
+│   ├── README-client.txt             # 打包进 Windows zip 的使用说明
 │   └── xuone-clash.yaml              # FlClash / Mihomo 配置模板
 ├── go.mod / go.sum
 ├── LICENSE                           # MIT（自写代码；未使用 AGPL 的 filefox/kcp-over-tcp 代码）
@@ -203,9 +204,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\install-client.ps1
 1. 从 GitHub Release 下载 `XuOne-client-windows-amd64.zip`，解压到 `C:\Program Files\XuOne`（含 `xuone-client.exe`、`WinDivert.dll`、`WinDivert64.sys`）。
 2. `-Bundle` base64url 解码写入 `config.json`，并 `icacls` 收紧为仅 SYSTEM/Administrators 可读（内含客户端私钥）。
 3. 生成 `C:\Program Files\XuOne\xu-one-clash.yaml`（FlClash/Mihomo 配置：`socks5 127.0.0.1:1080, udp: false`，规则 `MATCH,Proxy`）。
-4. 为服务器 IP 添加持久化直连路由（IPv6 `/128` 或 IPv4 `/32`，`RouteMetric 1`，写入 `ActiveStore` + `PersistentStore`），防止 FlClash TUN 把隧道流量再抓回去。
-5. `schtasks /Create /TN XuOneClient /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "\"C:\Program Files\XuOne\xuone-client.exe\" -config \"C:\Program Files\XuOne\config.json\""` 并立即启动。
+4. 为服务器 IP 添加**持久化**直连路由（`netsh interface ipv6|ipv4 add route ... store=persistent`，下一跳取默认路由的网关，IPv6 `/128` 或 IPv4 `/32`，metric 1），防止 FlClash TUN 把隧道流量再抓回去。注意不能把 `/128` 写成 on-link（`::`）——若服务器不在同一二层链路会直接断网（实测踩过）。
+5. `Register-ScheduledTask -TaskName XuOneClient -Trigger AtStartup -Principal SYSTEM(Highest)` 注册开机自启任务并立即启动。
 6. 运行 `xuone-client.exe -check` 做一次 FakeTCP 握手 + TLS 1.3 + smux 检查。
+
+> `install-client.ps1` 带中文提示，文件必须保存为 **UTF-8 with BOM**（Windows PowerShell 5.1 对无 BOM 的 UTF-8 脚本按 ANSI 解码会报语法错误）。修改脚本后请确认 BOM 仍在。
 
 常用参数：`-Version v0.1.0` 指定版本；`-SourceDir .\XuOne-client-windows-amd64` 用本地解压目录代替下载；`-NoRoute` 不添加路由；`-NoStart` 只安装不启动；`-SkipCheck` 跳过检查；`-Uninstall` 卸载（加 `-Purge` 同时删安装目录）。
 
@@ -232,7 +235,8 @@ curl.exe -x socks5h://127.0.0.1:1080 -m 15 https://api.ipify.org -w "`nHTTP %{ht
 schtasks /Query /TN XuOneClient /V /FO LIST                                                       # 查看任务状态
 schtasks /End /TN XuOneClient ; schtasks /Run /TN XuOneClient                                     # 重启任务
 Get-NetRoute -AddressFamily IPv6 -DestinationPrefix "<server>/128"                                # 查看直连路由
-Remove-NetRoute -AddressFamily IPv6 -DestinationPrefix "<server>/128" -Confirm:$false             # 撤销直连路由（加 -PolicyStore PersistentStore 删持久化项）
+Remove-NetRoute -AddressFamily IPv6 -DestinationPrefix "<server>/128" -Confirm:$false             # 撤销活动直连路由
+netsh interface ipv6 delete route prefix=<server>/128 interface=<ifIndex> store=persistent        # 撤销持久化直连路由
 ```
 
 ---
@@ -269,28 +273,34 @@ stats ...
 
 ---
 
-## 10. 重要说明：IPv6-only 服务器
+## 10. 重要说明：IPv6-only 服务器 + 宿主机 DNS64/NAT64
 
-当前部署的服务器（SGLite6）**只有 IPv6 全局地址、没有 IPv4 默认路由**：经隧道访问的目标域名若只有 A 记录（纯 IPv4 站点），服务端 `net.Dial` 会失败；有 AAAA 记录的站点（Google、Cloudflare、GitHub 等双栈站点）可用。若需访问 IPv4-only 站点，需要给服务器增加 IPv4 出口（IPv4 地址或 NAT64/DNS64），属于后续阶段。
+当前部署的服务器（SGLite6）**只有 IPv6 全局地址、没有 IPv4 默认路由**（`curl -4` 返回 000）。但它的上级网络提供了 **DNS64 + NAT64**：只有 A 记录的域名会被解析成 `2407:d840:20:1:...` 的合成 IPv6 地址并由 NAT64 出口访问 IPv4 互联网。
+
+实测（经隧道）：`api.ipify.org`（仅 A 记录）→ 200，出口 IP `103.190.178.253`；`www.baidu.com` → 200；Google/Cloudflare/GitHub → 200。
+
+限制：直接写 IPv4 字面量的目标（无 DNS 参与）在服务端没有 IPv4 路由，会失败；UDP 未支持。
 
 ---
 
 ## 11. 已验证 / 未验证清单
 
-**已验证（实际运行过）：**
+**已验证（实际运行过，2026-12-23）：**
 
 - Windows x64 + Go 1.24.3：`go build ./...`、`go vet ./...`（windows/amd64 与 linux/amd64）通过。
 - `internal/tunnel` 纯单测（bundle 编解码、目标地址编码、mTLS 双向 pin 含错误 pin 拒绝）在 Windows 通过。
 - Linux 6.6 命名空间内（`unshare -Urn`，Go 1.24.3）：`internal/faketcp` 回环 echo 测试（IPv4）通过；`internal/tunnel` 的 SOCKS5 → FakeTCP（127.0.0.1 与 ::1）→ KCP → TLS 1.3 → smux → 目标 echo 端到端测试通过（IPv4 与 IPv6 均通过）。
-- GitHub Actions `release` 工作流构建与 Release 产物（见仓库 Actions / Releases 页）。
-- 服务端 SGLite6 部署与 Windows 真机连接：见本轮交付说明中标明"已实测"的部分。
+- GitHub Actions `release` 工作流：v0.1.0 构建成功并发布 7 个 Release 资产（linux amd64/arm64 × server/keygen/client + `XuOne-client-windows-amd64.zip`）。
+- 服务端 SGLite6（Debian 11 x86_64，kernel 5.10.0-11-cloud-amd64，IPv6-only + DNS64/NAT64）：`install-server.sh --binary-dir` 安装成功；`xu-one.service` / `xu-one-firewall.service` active；journal 显示 `listening on [2407:d840:21:114:514::60]:4000`、`session [...] up`；ip6tables/iptables OUTPUT RST-drop 规则生效。
+- Windows 11 x64 真机（管理员，经公网 IPv6）：`xuone-client.exe -check` 通过（FakeTCP 握手 + TLS 1.3 双向 pin + smux，约 0.7–0.9s）；`install-client.ps1` 从 GitHub Release 一键安装成功（计划任务 `XuOneClient` SYSTEM 运行、`xu-one-clash.yaml` 生成、`/128` 持久化路由经默认网关）；经 `socks5h://127.0.0.1:1080`：google generate_204 = 204、api64.ipify.org 显示服务器 IPv6、api.ipify.org（IPv4-only，DNS64）= 200 / 103.190.178.253、cloudflare/github/baidu = 200；`-Uninstall` 能干净移除任务、进程、活动与持久路由。
+- **WinDivert 路径**：IPv6 过滤器/发包/收包/校验和已在真机实测通过。IPv4 路径（`ip and tcp and ip.SrcAddr == ...`）仍未在 Windows 真机实测。
 
-**未验证 / 需要你在真机确认：**
+**未验证 / 需要你确认：**
 
-- Windows 客户端 `transport_windows.go` 的 IPv4/IPv6 两条收发路径**以真机 `-check` 结果为准**（首次部署时实测）。
-- 公网 FakeTCP 穿越（宽带 NAT + 运营商 QoS + 云防火墙）是否放行 TCP 4000。
-- FlClash 导入 `xu-one-clash.yaml` 后系统代理/TUN 模式的实际表现。
-- 吞吐 / 延迟 / 长时间稳定性（阶段 0 基准尚未回传）。
+- Windows 客户端 IPv4 服务器路径（当前部署的服务器是 IPv6，未覆盖）。
+- FlClash 导入 `xu-one-clash.yaml` 后系统代理 / TUN 模式下的实际浏览体验（配置已生成并通过 YAML 校验，未在 FlClash 内实际加载）。
+- 吞吐 / 延迟 / 长时间稳定性与运营商 QoS 表现（阶段 0 基准尚未回传）。
+- 服务器重启后服务与防火墙规则是否自动恢复（由 systemd enable 保证，未实际 reboot 验证）。
 
 ---
 

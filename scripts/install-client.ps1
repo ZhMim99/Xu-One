@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   Xu-One Windows client one-click installer (run in an Administrator PowerShell).
@@ -60,34 +60,40 @@ function Get-ServerHost([string]$cfgPath) {
 
 function Add-ServerRoute([string]$hostIp) {
   try {
-    if ($hostIp.Contains(":")) {
-      $existing = Get-NetRoute -AddressFamily IPv6 -DestinationPrefix "$hostIp/128" -ErrorAction SilentlyContinue
-      if ($existing) { Write-Info "IPv6 直连路由已存在: $hostIp/128"; return }
-      $def = Get-NetRoute -AddressFamily IPv6 -DestinationPrefix "::/0" -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1
-      if (-not $def) { Write-Info "警告: 未找到 IPv6 默认路由，跳过直连路由 (如果 FlClash 开了 TUN 接管 IPv6，请手动为服务器地址加直连路由)"; return }
-      New-NetRoute -AddressFamily IPv6 -DestinationPrefix "$hostIp/128" -InterfaceIndex $def.ifIndex -NextHop "::" -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
-      New-NetRoute -AddressFamily IPv6 -DestinationPrefix "$hostIp/128" -InterfaceIndex $def.ifIndex -NextHop "::" -RouteMetric 1 -PolicyStore PersistentStore | Out-Null
-      Write-Info "已添加 IPv6 直连路由: $hostIp/128 (ifIndex $($def.ifIndex), 持久化)"
-    } else {
-      $existing = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix "$hostIp/32" -ErrorAction SilentlyContinue
-      if ($existing) { Write-Info "IPv4 直连路由已存在: $hostIp/32"; return }
-      $def = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1
-      if (-not $def) { Write-Info "警告: 未找到 IPv4 默认路由，跳过直连路由"; return }
-      New-NetRoute -AddressFamily IPv4 -DestinationPrefix "$hostIp/32" -InterfaceIndex $def.ifIndex -NextHop $def.NextHop -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
-      New-NetRoute -AddressFamily IPv4 -DestinationPrefix "$hostIp/32" -InterfaceIndex $def.ifIndex -NextHop $def.NextHop -RouteMetric 1 -PolicyStore PersistentStore | Out-Null
-      Write-Info "已添加 IPv4 直连路由: $hostIp/32 via $($def.NextHop) (持久化)"
-    }
+    $isV6 = $hostIp.Contains(":")
+    if ($isV6) { $af = "IPv6"; $pfx = "$hostIp/128"; $defPrefix = "::/0"; $ns = "ipv6" } else { $af = "IPv4"; $pfx = "$hostIp/32"; $defPrefix = "0.0.0.0/0"; $ns = "ipv4" }
+    $persist = $false
+    try { $persist = [bool](Get-NetRoute -AddressFamily $af -DestinationPrefix $pfx -PolicyStore PersistentStore -ErrorAction SilentlyContinue) } catch { }
+    $active = Get-NetRoute -AddressFamily $af -DestinationPrefix $pfx -ErrorAction SilentlyContinue
+    if ($active -and $persist) { Write-Info "$af 直连路由已存在: $pfx (已持久化)"; return }
+    $def = Get-NetRoute -AddressFamily $af -DestinationPrefix $defPrefix -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1
+    if (-not $def) { Write-Info "警告: 未找到 $af 默认路由，跳过直连路由 (如果 FlClash 开了 TUN 接管该协议，请手动为服务器地址加直连路由)"; return }
+    # netsh refuses to add a persistent route while a non-persistent one exists: drop the duplicate first
+    if ($active -and -not $persist) { $active | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue }
+    # Use the same next hop as the default route: "::"/"0.0.0.0" means the destination is on-link,
+    # otherwise the gateway must be given explicitly (an on-link /128 broke connectivity on 2026-12-23).
+    $nh = [string]$def.NextHop
+    $onLink = (-not $nh) -or $nh -eq "::" -or $nh -eq "0.0.0.0"
+    $nsArgs = @("interface", $ns, "add", "route", "prefix=$pfx", "interface=$($def.ifIndex)")
+    if (-not $onLink) { $nsArgs += "nexthop=$nh" }
+    $nsArgs += "metric=1"
+    $nsArgs += "store=persistent"
+    & netsh.exe @nsArgs | Out-Null
+    if ($LASTEXITCODE -eq 0) { Write-Info "已添加 $af 直连路由(持久化): $pfx (ifIndex $($def.ifIndex), via $nh)"; return }
+    Write-Info "netsh 添加持久化路由失败 (exit $LASTEXITCODE)，改为添加临时路由"
+    if ($onLink) { $nh = if ($isV6) { "::" } else { "0.0.0.0" } }
+    if ($isV6) { New-NetRoute -AddressFamily IPv6 -DestinationPrefix $pfx -InterfaceIndex $def.ifIndex -NextHop $nh -RouteMetric 1 | Out-Null }
+    else { New-NetRoute -AddressFamily IPv4 -DestinationPrefix $pfx -InterfaceIndex $def.ifIndex -NextHop $nh -RouteMetric 1 | Out-Null }
+    Write-Info "已添加 $af 直连路由(临时，重启后失效): $pfx"
   } catch { Write-Info "警告: 添加直连路由失败: $($_.Exception.Message)" }
 }
 
 function Remove-ServerRoute([string]$hostIp) {
   if (-not $hostIp) { return }
   try {
-    if ($hostIp.Contains(":")) { $pfx = "$hostIp/128"; $af = "IPv6" } else { $pfx = "$hostIp/32"; $af = "IPv4" }
-    foreach ($store in @("ActiveStore", "PersistentStore")) {
-      Get-NetRoute -AddressFamily $af -DestinationPrefix $pfx -PolicyStore $store -ErrorAction SilentlyContinue |
-        Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-    }
+    if ($hostIp.Contains(":")) { $af = "IPv6"; $pfx = "$hostIp/128"; $ns = "ipv6" } else { $af = "IPv4"; $pfx = "$hostIp/32"; $ns = "ipv4" }
+    Get-NetRoute -AddressFamily $af -DestinationPrefix $pfx -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+    & netsh.exe interface $ns delete route "prefix=$pfx" "store=persistent" 2>$null | Out-Null
     Write-Info "已删除直连路由 $pfx (如果存在)"
   } catch { Write-Info "警告: 删除直连路由失败: $($_.Exception.Message)" }
 }
@@ -97,8 +103,8 @@ function Remove-ServerRoute([string]$hostIp) {
 # ---------------------------------------------------------------------------
 if ($Uninstall) {
   $hostIp = Get-ServerHost $ConfigPath
-  & schtasks.exe /End /TN $TaskName 2>$null | Out-Null
-  & schtasks.exe /Delete /TN $TaskName /F 2>$null | Out-Null
+  try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch { }
+  try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
   Write-Info "已删除计划任务 $TaskName (如果存在)"
   Remove-ServerRoute $hostIp
   if ($Purge) {
@@ -112,16 +118,39 @@ if ($Uninstall) {
 }
 
 # ---------------------------------------------------------------------------
+# stop a previous instance before replacing files (re-install / upgrade)
+# ---------------------------------------------------------------------------
+try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch { }
+Get-Process -Name "xuone-client" -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($_.Path -ieq $ExePath) } | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 800
+
+# ---------------------------------------------------------------------------
 # acquire files
 # ---------------------------------------------------------------------------
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
   if ($Version -eq "latest") {
+    # Resolve the latest tag from the github.com redirect first (no API rate limit),
+    # and only fall back to the REST API if that fails.
     try {
       [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-      $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -UseBasicParsing -Headers @{ "User-Agent" = "xu-one-installer" }
-      $Version = [string]$rel.tag_name
-    } catch {
-      Fail "无法查询最新版本: $($_.Exception.Message)  (可以用 -Version v0.1.0 指定版本，或用 -SourceDir 指定本地目录)"
+      $req = [Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+      $req.AllowAutoRedirect = $false
+      $req.UserAgent = "xu-one-installer"
+      $resp = $null
+      try { $resp = $req.GetResponse() } catch [Net.WebException] { if ($_.Exception.Response) { $resp = $_.Exception.Response } }
+      if ($resp -and $resp.Headers["Location"]) {
+        $loc = [string]$resp.Headers["Location"]
+        if ($loc -match '/tag/([^/]+)$') { $Version = $Matches[1] }
+      }
+      if ($resp) { $resp.Close() }
+    } catch { }
+    if ($Version -eq "latest") {
+      try {
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -UseBasicParsing -Headers @{ "User-Agent" = "xu-one-installer" }
+        $Version = [string]$rel.tag_name
+      } catch {
+        Fail "无法查询最新版本: $($_.Exception.Message)  (可以用 -Version v0.1.0 指定版本，或用 -SourceDir 指定本地目录)"
+      }
     }
   }
   Write-Info "版本: $Version"
@@ -229,13 +258,15 @@ if (-not $NoRoute -and $hostIp) { Add-ServerRoute $hostIp }
 # ---------------------------------------------------------------------------
 # boot-time SYSTEM task + start + check
 # ---------------------------------------------------------------------------
-$tr = "`"$ExePath`" -config `"$ConfigPath`""
-& schtasks.exe /Create /TN $TaskName /SC ONSTART /RU SYSTEM /RL HIGHEST /TR $tr /F | Out-Null
-if ($LASTEXITCODE -ne 0) { Fail "schtasks 创建计划任务失败 (exit $LASTEXITCODE)" }
+$action = New-ScheduledTaskAction -Execute $ExePath -Argument "-config `"$ConfigPath`""
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "Xu-One SOCKS5 tunnel client" -Force | Out-Null
 Write-Info "已注册开机自启任务: $TaskName (SYSTEM, 最高权限)"
 
 if (-not $NoStart) {
-  & schtasks.exe /Run /TN $TaskName | Out-Null
+  Start-ScheduledTask -TaskName $TaskName
   Start-Sleep -Seconds 1
   Write-Info "已启动后台隧道客户端 (SOCKS5 监听: $socks)"
 }
