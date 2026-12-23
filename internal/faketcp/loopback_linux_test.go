@@ -131,6 +131,63 @@ func TestLoopbackEcho(t *testing.T) {
 	}
 }
 
+// TestLoopbackEchoIPv6 exercises the IPv6 raw-socket transport (including the
+// batched ReadBatch/recvmmsg receive path used by the production servers on
+// IPv6) over ::1.
+func TestLoopbackEchoIPv6(t *testing.T) {
+	const port = 41237
+	ip := net.ParseIP("::1")
+	srv, err := Listen(ip, port)
+	if err != nil {
+		t.Skipf("cannot open IPv6 raw socket: %v", err)
+	}
+	defer srv.Close()
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := srv.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if _, err := srv.WriteTo(buf[:n], addr); err != nil {
+				t.Logf("server echo: %v", err)
+			}
+		}
+	}()
+
+	serverAddr := &net.UDPAddr{IP: ip, Port: port}
+	cli, err := Dial(serverAddr)
+	if err != nil {
+		t.Fatalf("Dial IPv6: %v", err)
+	}
+	defer cli.Close()
+
+	buf := make([]byte, 4096)
+	for i := 0; i < 16; i++ {
+		payload := bytes.Repeat([]byte{byte(i)}, 64+i)
+		if _, err := cli.WriteTo(payload, serverAddr); err != nil {
+			t.Fatalf("WriteTo #%d: %v", i, err)
+		}
+		if err := cli.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		n, from, err := cli.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("ReadFrom #%d: %v", i, err)
+		}
+		if !bytes.Equal(buf[:n], payload) {
+			t.Fatalf("echo #%d mismatch: got %d bytes, want %d", i, n, len(payload))
+		}
+		if ua, ok := from.(*net.UDPAddr); !ok || !ua.IP.Equal(ip) || ua.Port != port {
+			t.Fatalf("echo #%d from %v, want %v", i, from, serverAddr)
+		}
+	}
+	if ss := srv.Stats(); ss.RxDropped != 0 || ss.RxBad != 0 || ss.Peers != 1 {
+		t.Fatalf("server stats=%+v, want 1 peer and no drops/bad packets", ss)
+	}
+}
+
 // TestDialNoServerTimesOut checks that Dial gives up when nothing answers.
 // It waits ~5s (5 SYN attempts of 1s).
 func TestDialNoServerTimesOut(t *testing.T) {

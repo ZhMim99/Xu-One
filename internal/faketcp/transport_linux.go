@@ -8,8 +8,13 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
+
+	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
 
 // isTransientSendError reports raw-socket send failures that represent
@@ -32,7 +37,39 @@ type linuxTransport struct {
 	local4  [4]byte
 	local16 [16]byte
 	segBuf  []byte // scratch buffer for outgoing segments; only used with PacketConn.mu held
+
+	// Batching: every outgoing segment is copied into a pooled buffer and
+	// queued; batchLoop drains up to linuxSendBatch segments per sendmmsg call.
+	// This removes one raw-socket syscall per KCP segment on the server.
+	batch4   *ipv4.PacketConn
+	batch6   *ipv6.PacketConn
+	outq     chan linuxOutSeg
+	done     chan struct{}
+	closeOne sync.Once
+
+	// Receive batching: ReadBatch (recvmmsg on Linux) drains up to
+	// linuxRecvBatch raw segments per syscall into preallocated buffers.
+	// Each buffer is large enough for an IPv4 header + TCP header + max
+	// FakeTCP segment.
+	rxBufs [][]byte
+	rx4    []ipv4.Message
+	rx6    []ipv6.Message
 }
+
+type linuxOutSeg struct {
+	dst  [16]byte
+	data []byte
+	slot *[]byte
+}
+
+const (
+	linuxSendBatch    = 64
+	linuxSendQueueCap = 8192
+	linuxRecvBatch    = 32
+	linuxRecvBufSize  = 2048
+)
+
+var linuxSegPool = sync.Pool{New: func() any { b := make([]byte, maxSegmentSize); return &b }}
 
 // Listen opens a fake TCP listener on ip:port. On Linux it is a raw
 // ip4:tcp / ip6:tcp socket bound to ip and requires root or CAP_NET_RAW.
@@ -76,7 +113,25 @@ func newLinuxTransport(localIP netip.Addr, localPort uint16) (*linuxTransport, e
 	}
 	_ = conn.SetReadBuffer(4 << 20)
 	_ = conn.SetWriteBuffer(4 << 20)
-	t := &linuxTransport{conn: conn, isV6: localIP.Is6(), segBuf: make([]byte, maxSegmentSize)}
+	t := &linuxTransport{conn: conn, isV6: localIP.Is6(), segBuf: make([]byte, maxSegmentSize), outq: make(chan linuxOutSeg, linuxSendQueueCap), done: make(chan struct{})}
+	t.rxBufs = make([][]byte, linuxRecvBatch)
+	for i := range t.rxBufs {
+		t.rxBufs[i] = make([]byte, linuxRecvBufSize)
+	}
+	if t.isV6 {
+		t.batch6 = ipv6.NewPacketConn(conn)
+		t.rx6 = make([]ipv6.Message, linuxRecvBatch)
+		for i := range t.rx6 {
+			t.rx6[i].Buffers = [][]byte{t.rxBufs[i]}
+		}
+	} else {
+		t.batch4 = ipv4.NewPacketConn(conn)
+		t.rx4 = make([]ipv4.Message, linuxRecvBatch)
+		for i := range t.rx4 {
+			t.rx4[i].Buffers = [][]byte{t.rxBufs[i]}
+		}
+	}
+	go t.batchLoop()
 	if t.isV6 {
 		copy(t.local16[:], localIP.AsSlice())
 	} else {
@@ -132,20 +187,204 @@ func attachPortFilter(conn *net.IPConn, port uint16) error {
 
 func (t *linuxTransport) sendSeg(dst netip.AddrPort, srcPort, dstPort uint16, seq, ack uint32, flags byte, payload []byte) error {
 	seg := buildSegment(t.segBuf, srcPort, dstPort, seq, ack, flags, defaultWindow, payload)
+	var dst16 [16]byte
 	if t.isV6 {
-		dst16 := dst.Addr().As16()
-		binary.BigEndian.PutUint16(seg[16:18], tcpChecksum6(t.local16, dst16, seg))
-		if _, err := t.conn.WriteToIP(seg, &net.IPAddr{IP: net.IP(dst16[:])}); err != nil {
-			return fmt.Errorf("faketcp: raw send to %s: %w", dst, err)
+		d := dst.Addr().As16()
+		binary.BigEndian.PutUint16(seg[16:18], tcpChecksum6(t.local16, d, seg))
+		copy(dst16[:], d[:])
+	} else {
+		d := dst.Addr().As4()
+		binary.BigEndian.PutUint16(seg[16:18], tcpChecksum(t.local4, d, seg))
+		copy(dst16[:4], d[:])
+	}
+	bufp := linuxSegPool.Get().(*[]byte)
+	buf := (*bufp)[:len(seg)]
+	copy(buf, seg)
+	select {
+	case t.outq <- linuxOutSeg{dst: dst16, data: buf, slot: bufp}:
+		return nil
+	default:
+		linuxSegPool.Put(bufp)
+		// Queue full: report transient pressure so the sender treats this
+		// segment as lost (KCP will retransmit) instead of blocking the lock.
+		return syscall.ENOBUFS
+	}
+}
+
+// batchLoop coalesces queued segments into as few sendmmsg calls as possible.
+// Transmit errors are intentionally ignored: FakeTCP is an unreliable datagram
+// layer and KCP/FEC recover lost segments.
+func (t *linuxTransport) batchLoop() {
+	if t.isV6 {
+		msgs := make([]ipv6.Message, 0, linuxSendBatch)
+		slots := make([]*[]byte, 0, linuxSendBatch)
+		addrs := make([]net.IPAddr, 0, linuxSendBatch)
+		for {
+			select {
+			case <-t.done:
+				return
+			case first := <-t.outq:
+				msgs = msgs[:0]
+				slots = slots[:0]
+				addrs = addrs[:0]
+				{
+					var a [16]byte
+					a = first.dst
+					addrs = append(addrs, net.IPAddr{IP: a[:]})
+					msgs = append(msgs, ipv6.Message{Buffers: [][]byte{first.data}, Addr: &addrs[len(addrs)-1]})
+					slots = append(slots, first.slot)
+				}
+			drain:
+				for len(msgs) < linuxSendBatch {
+					select {
+					case s := <-t.outq:
+						var a [16]byte
+						a = s.dst
+						addrs = append(addrs, net.IPAddr{IP: a[:]})
+						msgs = append(msgs, ipv6.Message{Buffers: [][]byte{s.data}, Addr: &addrs[len(addrs)-1]})
+						slots = append(slots, s.slot)
+					default:
+						break drain
+					}
+				}
+				sendAll6(t.batch6, msgs)
+				for i := range slots {
+					linuxSegPool.Put(slots[i])
+					msgs[i].Buffers = nil
+				}
+			}
+		}
+	}
+	msgs := make([]ipv4.Message, 0, linuxSendBatch)
+	slots := make([]*[]byte, 0, linuxSendBatch)
+	addrs := make([]net.IPAddr, 0, linuxSendBatch)
+	for {
+		select {
+		case <-t.done:
+			return
+		case first := <-t.outq:
+			msgs = msgs[:0]
+			slots = slots[:0]
+			addrs = addrs[:0]
+			{
+				var a [4]byte
+				copy(a[:], first.dst[:4])
+				addrs = append(addrs, net.IPAddr{IP: a[:]})
+				msgs = append(msgs, ipv4.Message{Buffers: [][]byte{first.data}, Addr: &addrs[len(addrs)-1]})
+				slots = append(slots, first.slot)
+			}
+		drain4:
+			for len(msgs) < linuxSendBatch {
+				select {
+				case s := <-t.outq:
+					var a [4]byte
+					copy(a[:], s.dst[:4])
+					addrs = append(addrs, net.IPAddr{IP: a[:]})
+					msgs = append(msgs, ipv4.Message{Buffers: [][]byte{s.data}, Addr: &addrs[len(addrs)-1]})
+					slots = append(slots, s.slot)
+				default:
+					break drain4
+				}
+			}
+			sendAll4(t.batch4, msgs)
+			for i := range slots {
+				linuxSegPool.Put(slots[i])
+				msgs[i].Buffers = nil
+			}
+		}
+	}
+}
+
+// recvBatch reads one recvmmsg batch and invokes handle for every TCP segment.
+// For IPv4 raw sockets x/net ReadBatch retains the IPv4 header (unlike
+// ReadFromIP), so the header is stripped here before handing the TCP segment to
+// the same parser used by the single-packet path.
+func (t *linuxTransport) recvBatch(handle func([]byte, netip.Addr)) error {
+	if t.isV6 {
+		for i := range t.rx6 {
+			t.rx6[i].N = 0
+			t.rx6[i].Addr = nil
+		}
+		n, err := t.batch6.ReadBatch(t.rx6, 0)
+		if err != nil {
+			return err
+		}
+		for i := 0; i < n; i++ {
+			m := &t.rx6[i]
+			if m.N <= 0 {
+				continue
+			}
+			src, ok := rawAddrIP(m.Addr, true)
+			if !ok {
+				continue
+			}
+			handle(m.Buffers[0][:m.N], src)
 		}
 		return nil
 	}
-	dst4 := dst.Addr().As4()
-	binary.BigEndian.PutUint16(seg[16:18], tcpChecksum(t.local4, dst4, seg))
-	if _, err := t.conn.WriteToIP(seg, &net.IPAddr{IP: net.IP(dst4[:])}); err != nil {
-		return fmt.Errorf("faketcp: raw send to %s: %w", dst, err)
+	for i := range t.rx4 {
+		t.rx4[i].N = 0
+		t.rx4[i].Addr = nil
+	}
+	n, err := t.batch4.ReadBatch(t.rx4, 0)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < n; i++ {
+		m := &t.rx4[i]
+		if m.N <= 0 {
+			continue
+		}
+		b := m.Buffers[0][:m.N]
+		if len(b) < 20 || b[0]>>4 != 4 {
+			continue
+		}
+		ihl := int(b[0]&0x0f) * 4
+		if ihl < 20 || ihl > len(b) {
+			continue
+		}
+		src, ok := rawAddrIP(m.Addr, false)
+		if !ok {
+			continue
+		}
+		handle(b[ihl:], src)
 	}
 	return nil
+}
+
+// rawAddrIP converts the source address returned by x/net ReadBatch.
+func rawAddrIP(a net.Addr, v6 bool) (netip.Addr, bool) {
+	var ip net.IP
+	switch x := a.(type) {
+	case *net.IPAddr:
+		if x != nil {
+			ip = x.IP
+		}
+	case *net.TCPAddr:
+		if x != nil {
+			ip = x.IP
+		}
+	case *net.UDPAddr:
+		if x != nil {
+			ip = x.IP
+		}
+	}
+	if v6 {
+		ip16 := ip.To16()
+		if ip16 == nil || len(ip) == net.IPv4len {
+			return netip.Addr{}, false
+		}
+		var b [16]byte
+		copy(b[:], ip16)
+		return netip.AddrFrom16(b), true
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return netip.Addr{}, false
+	}
+	var b [4]byte
+	copy(b[:], ip4)
+	return netip.AddrFrom4(b), true
 }
 
 func (t *linuxTransport) recvSeg(buf []byte) (int, netip.Addr, error) {
@@ -171,4 +410,60 @@ func (t *linuxTransport) recvSeg(buf []byte) (int, netip.Addr, error) {
 	return n, netip.AddrFrom4(b), nil
 }
 
-func (t *linuxTransport) close() error { return t.conn.Close() }
+// sendAll4 retries partial sendmmsg results and transient EAGAIN/ENOBUFS.
+// x/net returns the number actually sent; anything left is retried briefly and
+// then dropped as packet loss (KCP/FEC recover it).
+func sendAll4(pc *ipv4.PacketConn, msgs []ipv4.Message) {
+	start, attempts := 0, 0
+	for start < len(msgs) {
+		n, err := pc.WriteBatch(msgs[start:], 0)
+		if n > 0 {
+			start += n
+			attempts = 0
+		}
+		if start >= len(msgs) {
+			return
+		}
+		if err == nil && n == 0 {
+			return
+		}
+		if err != nil && !isTransientSendError(err) && n == 0 {
+			return
+		}
+		attempts++
+		if attempts >= 16 {
+			return
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+}
+
+func sendAll6(pc *ipv6.PacketConn, msgs []ipv6.Message) {
+	start, attempts := 0, 0
+	for start < len(msgs) {
+		n, err := pc.WriteBatch(msgs[start:], 0)
+		if n > 0 {
+			start += n
+			attempts = 0
+		}
+		if start >= len(msgs) {
+			return
+		}
+		if err == nil && n == 0 {
+			return
+		}
+		if err != nil && !isTransientSendError(err) && n == 0 {
+			return
+		}
+		attempts++
+		if attempts >= 16 {
+			return
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+}
+
+func (t *linuxTransport) close() error {
+	t.closeOne.Do(func() { close(t.done) })
+	return t.conn.Close()
+}

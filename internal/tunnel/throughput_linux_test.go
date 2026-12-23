@@ -45,7 +45,11 @@ func TestThroughputDownload(t *testing.T) {
 	feat := envInt("XU_TP_FEC_DATA", DefaultFECData)
 	fecp := envInt("XU_TP_FEC_PARITY", DefaultFECParity)
 
-	logger := log.New(io.Discard, "", 0)
+	logOut := io.Writer(io.Discard)
+	if os.Getenv("XU_TP_LOG") != "" {
+		logOut = os.Stderr
+	}
+	logger := log.New(logOut, "", log.LstdFlags)
 
 	// Bulk source target on the server side: writes forever as fast as the
 	// tunnel drains it.
@@ -223,3 +227,4 @@ func TestThroughputDownload(t *testing.T) {
 		t.Error("server did not stop")
 	}
 }
+

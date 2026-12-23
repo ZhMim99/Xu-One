@@ -30,7 +30,10 @@ func configureKCP(sess *kcp.UDPSession, mtu, sendWindow, recvWindow int) {
 		recvWindow = DefaultKCPWindow
 	}
 	sess.SetStreamMode(true)
-	sess.SetNoDelay(1, 20, 2, 1) // nodelay=1, 20ms interval, fast resend x2, no congestion control
+	// Keep the 20ms flush interval: a v0.4 experiment with 10ms on the
+	// AWS 100mbit/50ms netem profile increased KCP retransmissions ~10x and
+	// lowered throughput, so 20ms is retained.
+	sess.SetNoDelay(1, 20, 2, 1)
 	sess.SetWindowSize(sendWindow, recvWindow)
 	sess.SetACKNoDelay(false)
 	if !sess.SetMtu(mtu) {
@@ -43,7 +46,7 @@ func configureKCP(sess *kcp.UDPSession, mtu, sendWindow, recvWindow int) {
 // starving interactive streams. Keep-alives detect a dead tunnel within ~30s.
 //
 // Large stream/session buffers keep high-BDP links full (16 MiB session,
-// 2 MiB per stream). Head-of-line blocking of a closed bulk stream is instead
+// 8 MiB per stream). Head-of-line blocking of a closed bulk stream is instead
 // bounded by the KCP send window (see kcp_send_window): smux/TLS writes block
 // once KCP has that many unacknowledged segments, so at most one send window
 // of old bytes can sit ahead of a new stream's SYN in the KCP byte stream.
@@ -54,7 +57,10 @@ func newSmuxConfig() *smux.Config {
 	c.KeepAliveTimeout = 30 * time.Second
 	c.MaxFrameSize = 32768
 	c.MaxReceiveBuffer = 16 << 20
-	c.MaxStreamBuffer = 2 << 20
+	// Per-stream receive window: 2 MiB was marginal for high-BDP 4K streams
+	// (a 250 Mbps stream at 80 ms RTT holds ~2.5 MiB in flight), so raise it
+	// to 8 MiB while keeping the 16 MiB session-wide cap.
+	c.MaxStreamBuffer = 8 << 20
 	return c
 }
 
@@ -69,6 +75,7 @@ type Server struct {
 	synAuth  *synAuth
 	verifyIn func([]byte) bool // authenticates inbound (client->server) KCP payloads
 	limiters *clientRateLimiters
+	pc       *faketcp.PacketConn // set in Run before any session goroutine starts
 
 	// AllowLocalTargets allows dialing loopback/private/link-local targets.
 	// It exists only for tests; never enable it on a real server.
@@ -144,6 +151,7 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 	defer pc.Close()
+	s.pc = pc
 
 	ln, err := kcp.ServeConn(s.block, s.cfg.FECData, s.cfg.FECParity, pc)
 	if err != nil {
@@ -228,6 +236,18 @@ func (s *Server) handleSession(kc *kcp.UDPSession) {
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	s.slots.markAuthenticated(kc)
+	var stopFEC func()
+	if s.pc != nil {
+		remoteAddr := kc.RemoteAddr()
+		stopFEC = startFECController(kc, s.cfg.FECParity, autoFECEnabled(s.cfg.AutoFEC), s.logger, func() (uint64, uint64) {
+			g, d, ok := s.pc.PeerWireStats(remoteAddr)
+			if !ok {
+				return 0, 0
+			}
+			return g, d
+		})
+		defer stopFEC()
+	}
 	sessionState := newServerSessionState()
 
 	sm, err := smux.Server(tlsConn, newSmuxConfig())

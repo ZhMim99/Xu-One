@@ -20,3 +20,6 @@ require (
 	golang.org/x/sys v0.41.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
+
+replace github.com/xtaci/kcp-go/v5 => ./third_party/kcp-go
+

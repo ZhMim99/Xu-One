@@ -113,6 +113,13 @@ type transport interface {
 	close() error
 }
 
+// batchTransport is an optional transport extension that receives several TCP
+// segments per syscall (recvmmsg on Linux). readLoop falls back to recvSeg when
+// the backend does not implement it.
+type batchTransport interface {
+	recvBatch(handle func([]byte, netip.Addr)) error
+}
+
 // peer is the fake TCP state of one remote endpoint. All fields are guarded by PacketConn.mu.
 type peer struct {
 	raddr       netip.AddrPort
@@ -123,12 +130,23 @@ type peer struct {
 	createdAt   time.Time     // when the current SYN created/reset the state
 	established bool          // true only after an authenticated payload was received
 	halfElem    *list.Element // element in PacketConn.halfOpen while !established
+	rxGapBytes  uint64        // sequence-space bytes skipped (path loss / reorder estimate)
+	rxDataBytes uint64        // payload bytes actually received after establishment
 }
 
 type datagram struct {
 	from    netip.AddrPort
 	payload []byte
+	slot    *[]byte // pooled backing buffer, recycled by ReadFrom
 }
+
+// inboxPool removes the per-packet heap allocation on the receive path.
+// Packets are copied into a pooled 1600-byte slice, queued to the inbox, and
+// returned to the pool once kcp-go's ReadFrom has copied the payload out.
+var inboxPool = sync.Pool{New: func() any {
+	b := make([]byte, 1600)
+	return &b
+}}
 
 // pacedSegment is one encrypted KCP datagram waiting for its paced wire slot.
 type pacedSegment struct {
@@ -387,6 +405,15 @@ func DialWithOptions(server *net.UDPAddr, opts Options) (*PacketConn, error) {
 }
 
 func (c *PacketConn) readLoop() {
+	if bt, ok := c.tr.(batchTransport); ok {
+		handle := func(b []byte, src netip.Addr) { c.handleSegment(b, src) }
+		for {
+			if err := bt.recvBatch(handle); err != nil {
+				c.terminate(err)
+				return
+			}
+		}
+	}
 	buf := make([]byte, 65535)
 	for {
 		n, src, err := c.tr.recvSeg(buf)
@@ -466,6 +493,16 @@ func (c *PacketConn) handleSegment(b []byte, src netip.Addr) {
 	}
 	p.lastSeen = now
 	if len(payload) > 0 {
+		// Track wire-sequence gaps per peer. FakeTCP gives every transmitted
+		// segment (including retransmissions) a fresh contiguous sequence
+		// number, so a forward jump means missing raw segments. This is a
+		// cheap, unauthenticated-free path-loss signal for adaptive FEC.
+		if seqAfter(h.seq, p.rcvNxt) {
+			if gap := h.seq - p.rcvNxt; gap > 0 && gap < 1<<22 {
+				p.rxGapBytes += uint64(gap)
+			}
+		}
+		p.rxDataBytes += uint64(len(payload))
 		if end := h.seq + uint32(len(payload)); seqAfter(end, p.rcvNxt) {
 			p.rcvNxt = end
 		}
@@ -475,18 +512,69 @@ func (c *PacketConn) handleSegment(b []byte, src netip.Addr) {
 	if len(payload) == 0 {
 		return // pure ACK
 	}
-	cp := make([]byte, len(payload))
+	slotp := inboxPool.Get().(*[]byte)
+	buf := *slotp
+	if cap(buf) < len(payload) {
+		buf = make([]byte, len(payload))
+		slotp = &buf
+	}
+	cp := buf[:len(payload)]
 	copy(cp, payload)
 	if c.replay != nil && c.replay.observed(cp) {
 		c.stats.rxReplay.Add(1) // bounded-window duplicate mitigation, see replay.go
+		inboxPool.Put(slotp)
 		return
 	}
 	c.stats.rxBytes.Add(uint64(len(payload)))
 	select {
-	case c.in <- datagram{from: from, payload: cp}:
+	case c.in <- datagram{from: from, payload: cp, slot: slotp}:
 	default:
+		inboxPool.Put(slotp)
 		c.stats.rxDropped.Add(1) // inbox full: drop, KCP will retransmit
 	}
+}
+
+// PeerWireStats returns cumulative wire-sequence gap bytes and received
+// payload bytes for addr. Callers can diff successive samples to estimate raw
+// FakeTCP path loss over an interval. ok is false when no peer exists.
+func (c *PacketConn) PeerWireStats(addr net.Addr) (gapBytes, dataBytes uint64, ok bool) {
+	ap, err := addrPortOf(addr)
+	if err != nil {
+		return 0, 0, false
+	}
+	c.mu.Lock()
+	p := c.peers[ap]
+	if p == nil {
+		c.mu.Unlock()
+		return 0, 0, false
+	}
+	gap, data := p.rxGapBytes, p.rxDataBytes
+	c.mu.Unlock()
+	return gap, data, true
+}
+
+// PeerGapRatio returns an estimate of recent raw FakeTCP path loss for addr:
+// skipped wire-sequence bytes divided by all expected bytes (received +
+// skipped). It is used by the adaptive FEC controller and is only meaningful
+// once a peer has received some traffic; 0 is returned before that.
+func (c *PacketConn) PeerGapRatio(addr net.Addr) float64 {
+	ap, err := addrPortOf(addr)
+	if err != nil {
+		return 0
+	}
+	c.mu.Lock()
+	p := c.peers[ap]
+	if p == nil {
+		c.mu.Unlock()
+		return 0
+	}
+	gap, data := p.rxGapBytes, p.rxDataBytes
+	c.mu.Unlock()
+	total := gap + data
+	if total == 0 {
+		return 0
+	}
+	return float64(gap) / float64(total)
 }
 
 // handleSyn answers a client SYN with SYN|ACK and creates (or resets) the peer state.
@@ -582,12 +670,12 @@ func (c *PacketConn) sendPeerLocked(p *peer, flags byte, payload []byte) error {
 	// as a fatal socket error and surface a partial write to smux/TLS, which
 	// corrupts framing.
 	var err error
-	for attempt := 0; attempt < 500; attempt++ {
+	for attempt := 0; attempt < 8; attempt++ {
 		err = c.tr.sendSeg(p.raddr, uint16(c.local.Port), p.raddr.Port(), seq, p.rcvNxt, flags, payload)
 		if err == nil || !isTransientSendError(err) {
 			break
 		}
-		if attempt < 499 {
+		if attempt < 7 {
 			// Let the kernel/qdisc drain a slot instead of dropping bursts
 			// (which would cause a retransmission storm under FEC/window load).
 			time.Sleep(50 * time.Microsecond)
@@ -814,6 +902,9 @@ func (c *PacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		case d := <-c.in:
 			stopTimer(timer)
 			n := copy(p, d.payload)
+			if d.slot != nil {
+				inboxPool.Put(d.slot)
+			}
 			return n, udpAddr(d.from), nil
 		case <-c.done:
 			stopTimer(timer)

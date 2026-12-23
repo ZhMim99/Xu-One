@@ -260,11 +260,19 @@ func (c *Client) dialOnce(ctx context.Context) (*dialedSession, error) {
 		_ = pc.Close()
 		return nil, fmt.Errorf("smux client: %w", err)
 	}
+	stopFEC := startFECController(ks, c.cfg.FECParity, autoFECEnabled(c.cfg.AutoFEC), c.logger, func() (uint64, uint64) {
+		g, d, ok := pc.PeerWireStats(raddr)
+		if !ok {
+			return 0, 0
+		}
+		return g, d
+	})
 	closeSm := func() { _ = sm.Close() }
 	lc.onDead.Store(&closeSm)
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
+			stopFEC()
 			_ = sm.Close()
 			_ = tlsConn.Close()
 			_ = ks.Close()

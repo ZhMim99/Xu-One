@@ -68,8 +68,12 @@ type windowsTransport struct {
 	isV6    bool
 	local4  [4]byte
 	local16 [16]byte
-	pktBuf  []byte // scratch for outgoing IP packets; only used with PacketConn.mu held
-	ipID    atomic.Uint32
+	pktBuf    []byte // scratch for outgoing IP packets; only used with PacketConn.mu held
+	ipID      atomic.Uint32
+	mux       *winMux
+	in        chan winRecvSeg
+	shared    bool
+	localPort uint16
 }
 
 // Listen is not implemented on Windows: the server runs on Debian/Linux.
@@ -94,34 +98,7 @@ func newDialTransport(local, remote netip.AddrPort) (transport, error) {
 	if local.Addr().Is6() != remote.Addr().Is6() {
 		return nil, fmt.Errorf("faketcp: local %s and server %s are different address families", local.Addr(), remote.Addr())
 	}
-	if err := modWinDivert.Load(); err != nil {
-		return nil, fmt.Errorf("faketcp: load WinDivert.dll: %w (put WinDivert.dll and WinDivert64.sys next to the exe)", err)
-	}
-	isV6 := local.Addr().Is6()
-	var filter string
-	if isV6 {
-		filter = fmt.Sprintf("inbound and ipv6 and tcp and ipv6.SrcAddr == %s and tcp.SrcPort == %d and tcp.DstPort == %d",
-			remote.Addr(), remote.Port(), local.Port())
-	} else {
-		filter = fmt.Sprintf("inbound and ip and tcp and ip.SrcAddr == %s and tcp.SrcPort == %d and tcp.DstPort == %d",
-			remote.Addr(), remote.Port(), local.Port())
-	}
-	filterPtr, err := syscall.BytePtrFromString(filter)
-	if err != nil {
-		return nil, err
-	}
-	h, _, callErr := procOpen.Call(uintptr(unsafe.Pointer(filterPtr)), winDivertLayerNetwork, 0, 0)
-	if h == 0 || h == ^uintptr(0) {
-		return nil, fmt.Errorf("faketcp: WinDivertOpen(%q) failed: %v (run as Administrator; WinDivert 2.2 DLL and driver must be next to the exe)", filter, callErr)
-	}
-	t := &windowsTransport{handle: h, isV6: isV6, pktBuf: make([]byte, ipv6HeaderLen+maxSegmentSize)}
-	if isV6 {
-		t.local16 = local.Addr().As16()
-	} else {
-		t.local4 = local.Addr().As4()
-	}
-	t.ipID.Store(randomUint32())
-	return t, nil
+	return acquireSharedTransport(local, remote)
 }
 
 func (t *windowsTransport) sendSeg(dst netip.AddrPort, srcPort, dstPort uint16, seq, ack uint32, flags byte, payload []byte) error {
@@ -200,6 +177,9 @@ func (t *windowsTransport) send(pkt []byte, addr *winDivertAddress) error {
 // recvSeg waits for the next captured packet, strips the IP header and returns
 // the TCP segment. The handle's filter already guarantees IPv4/IPv6 + TCP.
 func (t *windowsTransport) recvSeg(buf []byte) (int, netip.Addr, error) {
+	if t.shared && t.mux != nil {
+		return t.recvShared(buf)
+	}
 	for {
 		var addr winDivertAddress
 		var n uint32
@@ -236,6 +216,9 @@ func (t *windowsTransport) recvSeg(buf []byte) (int, netip.Addr, error) {
 }
 
 func (t *windowsTransport) close() error {
+	if t.shared && t.mux != nil {
+		return t.releaseShared()
+	}
 	if t.handle == 0 {
 		return nil
 	}

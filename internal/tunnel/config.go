@@ -143,6 +143,7 @@ type ClientConfig struct {
 	MTU           int    `json:"mtu"`                       // KCP MTU, default 1200
 	FECData       int    `json:"fec_data"`                  // KCP FEC data shards, default 10 (parity 0 disables FEC)
 	FECParity     int    `json:"fec_parity"`                // KCP FEC parity shards, default 3
+	AutoFEC       *bool  `json:"auto_fec,omitempty"`        // adaptive parity pruning (default true; explicit false disables)
 	KCPWindow     int    `json:"kcp_window"`                // legacy combined KCP window in segments, default 4096 (fallback for the two below)
 	KCPSendWindow int    `json:"kcp_send_window,omitempty"` // KCP send window in segments, 0 = use kcp_window; smaller values bound sender backlog
 	KCPRecvWindow int    `json:"kcp_recv_window,omitempty"` // KCP receive window in segments, 0 = use kcp_window
@@ -237,6 +238,7 @@ type ServerConfig struct {
 	MaxSessions   int    `json:"max_sessions"`              // concurrent KCP sessions, default 64
 	FECData       int    `json:"fec_data"`                  // KCP FEC data shards, default 10 (must match the client; parity 0 disables FEC)
 	FECParity     int    `json:"fec_parity"`                // KCP FEC parity shards, default 3 (must match the client)
+	AutoFEC       *bool  `json:"auto_fec,omitempty"`        // adaptive parity pruning (default true; explicit false disables)
 	KCPWindow     int    `json:"kcp_window"`                // legacy combined KCP window in segments, default 4096 (fallback for the two below)
 	KCPSendWindow int    `json:"kcp_send_window,omitempty"` // KCP send window in segments, 0 = use kcp_window; smaller values bound sender backlog
 	KCPRecvWindow int    `json:"kcp_recv_window,omitempty"` // KCP receive window in segments, 0 = use kcp_window

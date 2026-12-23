@@ -69,8 +69,8 @@ Xu-One/
 | KCP 加密 / 防重放 | **v0.3.0 起**：预共享密钥 `psk`（base64 的 32 字节随机数，两端一致）经 HKDF-SHA256 派生两把方向密钥（`client-to-server` / `server-to-client` 的 info 不同），用 `kcp.NewAEADCrypt` 的 XChaCha20-Poly1305（24 字节随机 nonce/包，16 字节 tag）；两端各自 Seal=出方向、Open=入方向，反射回发送端的包解不开。FakeTCP 层另有**有限窗口**的重复包缓存（最近 8192 个载荷的 SHA-256 前 16 字节，仅内存、重启丢失，只是缓解，不是安全边界） |
 | 握手状态管理 | **v0.3.0 起**：SYN 的 ISN 带无状态预认证（低 16 位 = 截断 HMAC-SHA256(synKey, 30s 时间窗 ‖ 高 16 位随机数)），校验失败不分配状态、不回包；peer 只有收到通过 AEAD 校验的载荷才转 `established`；半开超时 6s（FIFO，名额满时先淘汰最老的半开 peer，已建立的不淘汰），established 空闲 60s 清理；会话名额满时优先关闭未完成认证（10s 内未完成 TLS 握手）的会话 |
 | 认证 + 加密 | TLS 1.3（`MinVersion=TLS1.3`），双方各持一张自签 ECDSA P-256 证书（10 年）；服务端 `RequireAnyClientCert` + 校验客户端证书 SHA-256 pin；客户端 `InsecureSkipVerify` + `VerifyPeerCertificate` 校验服务端证书 SHA-256 pin（pin 即信任锚，来自 `xuone-keygen`） |
-| 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，**MaxReceiveBuffer 16MB，MaxStreamBuffer 2MB**（v0.3.2 恢复大缓冲；关闭大流后的队头阻塞改由 KCP 发送窗口 1024 限制，见 §8.3/§8.4） |
-| 抗突发 | FakeTCP `inboxSize` 8192 个报文；可选 `tx_rate_kbps` 在 **KCP 之前**（TLS/smux 写入侧 `pacedConn` 令牌桶）按线路速率匀速限速，默认 0=不限；每 5 秒打印一次 KCP 重传/丢包/FEC 恢复与 `rx_dropped` |
+| 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，**MaxReceiveBuffer 16MB，MaxStreamBuffer 8MB**（v0.4.0 起） |
+| 抗突发 | FakeTCP `inboxSize` 8192 个报文；可选 `tx_rate_kbps` 在 FakeTCP 实际发送段上按客户端共享令牌桶匀速限速（含 FEC/重传），默认 0=不限；自适应 FEC `auto_fec` 默认开启（低丢包剪枝到 0/3）；每 5 秒打印一次 KCP 重传/丢包/FEC 恢复与 `rx_dropped` |
 | 本地代理 | SOCKS5 无用户名密码（仅监听 `127.0.0.1:1080`），仅 CONNECT（TCP），不支持 UDP ASSOCIATE |
 | 服务端出口 | 服务端直接 `net.Dial` 目标，拒绝回环/私网/链路本地/组播/CGNAT/保留地址（SSRF 防护） |
 
@@ -495,6 +495,10 @@ unshare -n sh -c '
   - 120 秒连续拖动：49 轮、245 条新连接、0 失败，最大建立 847ms，平均 398ms。
   - 20 Mbps 手动限速（4 会话共享）：FakeTCP 载荷接收单流 18.13 Mbps / 4 并发 18.10 Mbps，未被放大到 4 倍；低速率下 KCP 会因限速队列产生部分伪重传，应用层有效吞吐约 8～10 Mbps，但线上总量受同一令牌桶约束。
 - Windows `go vet ./...`、`go test ./...` 与 Linux 安全回归（TunnelLoopback IPv4/IPv6、FloodLegitClientConnects、ReconnectAfterServerRestart、WrongPSK）均通过。
+
+## 8.8 v0.4.0：数据面重做（批量收发、共享 WinDivert、自适应 FEC、8 MiB smux）
+
+完整说明、实测数字和未验证项见 Release 页面（源文件 `docs/releases/v0.4.0.md`）。摘要：Linux FakeTCP 改用 `sendmmsg`/`recvmmsg` 批量收发；Windows 客户端会话池共享一个 WinDivert 句柄；本地 MIT `kcp-go` 副本支持自适应 FEC 剪枝（`auto_fec` 默认开启，干净线路剪到 0/3 并跳过 RS 编码/parity 加密）；smux `MaxStreamBuffer` 提升到 8 MiB。AWS 干净回环吞吐从 v0.3.5 的约 150 Mbps 提升到约 210 Mbps（+39%）；真实 AWS/SGLite6 服务端 v0.4.0 线路结果待部署后实测，详见 Release 说明。
 
 ---
 
