@@ -22,6 +22,7 @@ func TestBundleRoundTrip(t *testing.T) {
 		CertPin:    "cGlu",
 		ClientCert: string(certPEM),
 		ClientKey:  string(keyPEM),
+		PSK:        testPSK,
 	}
 	bundle, err := cfg.EncodeBundle()
 	if err != nil {
@@ -31,7 +32,7 @@ func TestBundleRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Server != cfg.Server || got.CertPin != cfg.CertPin || got.SocksListen != DefaultSocksListen || got.MTU != DefaultMTU {
+	if got.Server != cfg.Server || got.CertPin != cfg.CertPin || got.SocksListen != DefaultSocksListen || got.MTU != DefaultMTU || got.PSK != testPSK {
 		t.Fatalf("round trip mismatch: %+v", got)
 	}
 	if _, err := DecodeBundle("not-base64!!!"); err == nil {

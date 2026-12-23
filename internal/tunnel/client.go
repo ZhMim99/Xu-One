@@ -24,6 +24,9 @@ type Client struct {
 	cfg     ClientConfig
 	tlsConf *tls.Config
 	logger  *log.Logger
+	block   kcp.BlockCrypt
+	synAuth *synAuth
+	verifyIn func([]byte) bool // authenticates inbound (server->client) KCP payloads
 
 	mu   sync.RWMutex
 	sess *smux.Session
@@ -43,10 +46,22 @@ func NewClient(cfg ClientConfig, logger *log.Logger) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	block, err := newKCPBlock(cfg.PSK, true)
+	if err != nil {
+		return nil, err
+	}
+	synAuth, err := newSynAuth(cfg.PSK)
+	if err != nil {
+		return nil, err
+	}
+	verifyIn, err := newPayloadVerifier(cfg.PSK, false)
+	if err != nil {
+		return nil, err
+	}
 	if logger == nil {
 		logger = log.New(os.Stdout, "", log.LstdFlags)
 	}
-	return &Client{cfg: cfg, tlsConf: tlsConf, logger: logger}, nil
+	return &Client{cfg: cfg, tlsConf: tlsConf, logger: logger, block: block, synAuth: synAuth, verifyIn: verifyIn}, nil
 }
 
 // Run starts the SOCKS5 listener and keeps the tunnel connected until ctx is
@@ -57,7 +72,7 @@ func (c *Client) Run(ctx context.Context) error {
 		return fmt.Errorf("listen SOCKS5 on %s: %w", c.cfg.SocksListen, err)
 	}
 	defer ln.Close()
-	c.logger.Printf("SOCKS5 proxy listening on %s -> tunnel to %s (fec=%d/%d window=%d mtu=%d tx_rate=%dkbps)",
+	c.logger.Printf("SOCKS5 proxy listening on %s -> tunnel to %s (FakeTCP+SYN-HMAC, KCP XChaCha20-Poly1305 fec=%d/%d window=%d mtu=%d tx_rate=%dkbps)",
 		ln.Addr(), c.cfg.Server, c.cfg.FECData, c.cfg.FECParity, c.cfg.KCPWindow, c.cfg.MTU, c.cfg.TxRateKBps)
 
 	go func() {
@@ -122,18 +137,22 @@ func (c *Client) statsLoop(ctx context.Context) {
 			pc, ks := c.pc, c.ks
 			c.statMu.Unlock()
 			ksn := readKCPSnmp()
-			var rxDropped uint64
+			var rxDropped, rxReplay, rxBadAuth uint64
 			var srtt int32
 			var rto uint32
 			if pc != nil {
-				rxDropped = pc.Stats().RxDropped
+				st := pc.Stats()
+				rxDropped = st.RxDropped
+				rxReplay = st.RxReplay
+				rxBadAuth = st.RxBadAuth
 			}
 			if ks != nil {
 				srtt = ks.GetSRTT()
 				rto = ks.GetRTO()
 			}
-			c.logger.Printf("kcp stats retrans=%d lost=%d fec_recovered=%d fec_errs=%d rx_dropped=%d in_seg=%d out_seg=%d srtt_ms=%d rto_ms=%d connected=%t",
-				ksn.RetransSegs, ksn.LostSegs, ksn.FECRecovered, ksn.FECErrs, rxDropped, ksn.InSegs, ksn.OutSegs, srtt, rto, ks != nil)
+			goro, heap := runtimeStats()
+			c.logger.Printf("kcp stats retrans=%d lost=%d fec_recovered=%d fec_errs=%d bad_crypto=%d rx_dropped=%d rx_replay=%d rx_bad_auth=%d in_seg=%d out_seg=%d srtt_ms=%d rto_ms=%d connected=%t goroutines=%d heap_mb=%.1f",
+				ksn.RetransSegs, ksn.LostSegs, ksn.FECRecovered, ksn.FECErrs, ksn.BadCrypto, rxDropped, rxReplay, rxBadAuth, ksn.InSegs, ksn.OutSegs, srtt, rto, ks != nil, goro, heap)
 		}
 	}
 }
@@ -191,7 +210,10 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve %s: %w", c.cfg.Server, err)
 	}
-	pc, err := faketcp.Dial(raddr)
+	pc, err := faketcp.DialWithOptions(raddr, faketcp.Options{
+		SynAuth:       c.synAuth,
+		VerifyPayload: c.verifyIn,
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -199,7 +221,7 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 	if c.cfg.TxRateKBps > 0 {
 		pc.SetSendRate(txBytesPerSec(c.cfg.TxRateKBps))
 	}
-	ks, err := kcp.NewConn2(raddr, nil, c.cfg.FECData, c.cfg.FECParity, pc)
+	ks, err := kcp.NewConn2(raddr, c.block, c.cfg.FECData, c.cfg.FECParity, pc)
 	if err != nil {
 		_ = pc.Close()
 		return nil, nil, fmt.Errorf("kcp session: %w", err)
@@ -207,7 +229,7 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 	configureKCP(ks, c.cfg.MTU, c.cfg.KCPWindow)
 
 	tlsConn := tls.Client(ks, c.tlsConf)
-	_ = tlsConn.SetDeadline(time.Now().Add(20 * time.Second))
+	_ = tlsConn.SetDeadline(time.Now().Add(authTimeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = ks.Close()
 		_ = pc.Close()

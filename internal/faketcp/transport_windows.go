@@ -70,6 +70,11 @@ func Listen(ip net.IP, port int) (*PacketConn, error) {
 	return nil, fmt.Errorf("%w: Listen is only implemented on Linux (run xuone-server on Linux)", ErrNotSupported)
 }
 
+// ListenWithOptions is Listen with extra options; also Linux-only.
+func ListenWithOptions(ip net.IP, port int, opts Options) (*PacketConn, error) {
+	return nil, fmt.Errorf("%w: Listen is only implemented on Linux (run xuone-server on Linux)", ErrNotSupported)
+}
+
 func newListenTransport(netip.Addr, uint16) (transport, error) {
 	return nil, fmt.Errorf("%w: Listen is only implemented on Linux", ErrNotSupported)
 }

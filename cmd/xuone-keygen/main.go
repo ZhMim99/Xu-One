@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/ZhMim99/Xu-One/internal/tunnel"
 )
@@ -32,6 +33,7 @@ func run() int {
 	kcpWindow := flag.Int("kcp-window", tunnel.DefaultKCPWindow, "KCP send/receive window in segments written to both ends")
 	txRate := flag.Int("tx-rate-kbps", 0, "server->client FakeTCP pacing in kbit/s written to the server config (0 = unlimited)")
 	force := flag.Bool("force", false, "regenerate certificates even if they already exist")
+	pskFlag := flag.String("psk", "", "base64 32-byte pre-shared key for KCP AEAD + SYN pre-auth (default: keep the existing psk in <dir>/config.json, otherwise generate a new one)")
 	flag.Parse()
 
 	if err := os.MkdirAll(*dir, 0o755); err != nil {
@@ -50,6 +52,32 @@ func run() int {
 	}
 	if net.ParseIP(listenIP) == nil {
 		fmt.Fprintf(os.Stderr, "-listen %q is not an IP address\n", listenIP)
+		return 1
+	}
+
+	// Resolve the PSK before touching anything: -psk if given, else the psk
+	// already present in <dir>/config.json (so re-running keygen to update
+	// FEC/window settings keeps existing clients working), else a fresh one.
+	psk := strings.TrimSpace(*pskFlag)
+	cfgPath := filepath.Join(*dir, "config.json")
+	if psk == "" {
+		if raw, err := os.ReadFile(cfgPath); err == nil {
+			var old tunnel.ServerConfig
+			if json.Unmarshal(raw, &old) == nil && tunnel.ValidatePSK(strings.TrimSpace(old.PSK)) == nil {
+				psk = strings.TrimSpace(old.PSK)
+			}
+		}
+	}
+	if psk == "" {
+		gen, err := tunnel.GeneratePSK()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		psk = gen
+	}
+	if err := tunnel.ValidatePSK(psk); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
 
@@ -127,6 +155,7 @@ func run() int {
 		FECParity:   *fecParity,
 		KCPWindow:   *kcpWindow,
 		TxRateKBps:  *txRate,
+		PSK:         psk,
 	}
 	if err := sc.Normalize(); err != nil {
 		fmt.Fprintf(os.Stderr, "server config: %v\n", err)
@@ -155,6 +184,7 @@ func run() int {
 		// Client->server pacing is left unlimited by default; the server-side
 		// tx_rate_kbps (downlink) is the one that matters for browsing/video.
 		TxRateKBps: 0,
+		PSK:        psk,
 	}
 	if err := cc.Normalize(); err != nil {
 		fmt.Fprintf(os.Stderr, "client config: %v\n", err)
@@ -175,6 +205,7 @@ func run() int {
 	fmt.Printf("fec=%d/%d\n", sc.FECData, sc.FECParity)
 	fmt.Printf("kcp_window=%d\n", sc.KCPWindow)
 	fmt.Printf("tx_rate_kbps=%d\n", sc.TxRateKBps)
+	fmt.Printf("psk_configured=true (in config.json and bundle; keep it secret)\n")
 	fmt.Printf("server_cert_pin=%s\n", serverPin)
 	fmt.Printf("client_cert_pin=%s\n", clientPin)
 	fmt.Printf("config=%s\n", filepath.Join(*dir, "config.json"))

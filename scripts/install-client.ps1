@@ -194,12 +194,14 @@ if (-not [string]::IsNullOrWhiteSpace($Bundle)) {
   switch ($b.Length % 4) { 2 { $b += "==" } 3 { $b += "=" } }
   try { $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)) } catch { Fail "Bundle 不是合法的 base64url 字符串" }
   try { $cfg = $json | ConvertFrom-Json } catch { Fail "Bundle 解码后不是合法 JSON" }
-  foreach ($k in @("server", "cert_pin", "client_cert", "client_key")) {
+  foreach ($k in @("server", "cert_pin", "client_cert", "client_key", "psk")) {
     if (-not $cfg.$k) { Fail "Bundle 缺少字段: $k" }
   }
   [IO.File]::WriteAllText($ConfigPath, $json, (New-Object Text.UTF8Encoding($false)))
   Write-Info "已写入 $ConfigPath (server=$($cfg.server))"
 } elseif (Test-Path -LiteralPath $ConfigPath) {
+  $existing = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (-not $existing.psk) { Fail "已有 config.json 缺少 psk 字段（v0.3.0 起必填）。请用服务器上的 client-bundle.txt 重新运行安装脚本并传入 -Bundle。" }
   Write-Info "未提供 -Bundle，继续使用已有 $ConfigPath"
 } else {
   Fail "首次安装必须提供 -Bundle '<服务器安装脚本输出的 BUNDLE 字符串>'"

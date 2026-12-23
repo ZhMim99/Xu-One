@@ -27,16 +27,21 @@ type linuxTransport struct {
 // Listen opens a fake TCP listener on ip:port. On Linux it is a raw
 // ip4:tcp / ip6:tcp socket bound to ip and requires root or CAP_NET_RAW.
 func Listen(ip net.IP, port int) (*PacketConn, error) {
+	return ListenWithOptions(ip, port, Options{})
+}
+
+// ListenWithOptions is Listen with handshake hygiene / pre-auth options.
+func ListenWithOptions(ip net.IP, port int, opts Options) (*PacketConn, error) {
 	if ip4 := ip.To4(); ip4 != nil {
 		var b [4]byte
 		copy(b[:], ip4)
-		return listen(netip.AddrFrom4(b), port)
+		return listen(netip.AddrFrom4(b), port, opts)
 	}
 	if len(ip) == net.IPv6len {
 		if ip16 := ip.To16(); ip16 != nil {
 			var b [16]byte
 			copy(b[:], ip16)
-			return listen(netip.AddrFrom16(b), port)
+			return listen(netip.AddrFrom16(b), port, opts)
 		}
 	}
 	return nil, errors.New("faketcp: Listen requires an IPv4 or IPv6 address")

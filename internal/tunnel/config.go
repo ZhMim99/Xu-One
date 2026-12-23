@@ -94,6 +94,7 @@ type ClientConfig struct {
 	FECParity   int    `json:"fec_parity"`   // KCP FEC parity shards, default 3
 	KCPWindow   int    `json:"kcp_window"`   // KCP send/receive window in segments, default 4096
 	TxRateKBps  int    `json:"tx_rate_kbps"` // client->server FakeTCP pacing in kbit/s, 0 = unlimited
+	PSK         string `json:"psk"`          // base64 32-byte pre-shared key (required; KCP AEAD + SYN pre-auth)
 }
 
 // Normalize validates the config and fills defaults.
@@ -106,6 +107,10 @@ func (c *ClientConfig) Normalize() error {
 		return errors.New("config: cert_pin is empty")
 	case c.ClientCert == "" || c.ClientKey == "":
 		return errors.New("config: client_cert / client_key is empty")
+	}
+	c.PSK = strings.TrimSpace(c.PSK)
+	if err := ValidatePSK(c.PSK); err != nil {
+		return err
 	}
 	if c.SocksListen == "" {
 		c.SocksListen = DefaultSocksListen
@@ -174,6 +179,7 @@ type ServerConfig struct {
 	FECParity   int    `json:"fec_parity"`    // KCP FEC parity shards, default 3 (must match the client)
 	KCPWindow   int    `json:"kcp_window"`    // KCP send/receive window in segments, default 4096
 	TxRateKBps  int    `json:"tx_rate_kbps"`  // server->client FakeTCP pacing in kbit/s, 0 = unlimited
+	PSK         string `json:"psk"`           // base64 32-byte pre-shared key (required; KCP AEAD + SYN pre-auth)
 }
 
 // Normalize validates the config and fills defaults.
@@ -190,6 +196,10 @@ func (c *ServerConfig) Normalize() error {
 	}
 	if c.ClientPin == "" {
 		return errors.New("config: client_pin is empty")
+	}
+	c.PSK = strings.TrimSpace(c.PSK)
+	if err := ValidatePSK(c.PSK); err != nil {
+		return err
 	}
 	if c.MTU == 0 {
 		c.MTU = DefaultMTU

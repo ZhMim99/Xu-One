@@ -2,8 +2,11 @@ package tunnel
 
 import "testing"
 
+// testPSK is a fixed 32-byte base64 key used by the tests.
+const testPSK = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+
 func TestFECNormalizeDefaults(t *testing.T) {
-	c := ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k"}
+	c := ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", PSK: testPSK}
 	if err := c.Normalize(); err != nil {
 		t.Fatalf("Normalize: %v", err)
 	}
@@ -19,7 +22,7 @@ func TestFECNormalizeDefaults(t *testing.T) {
 }
 
 func TestFECDisableExplicit(t *testing.T) {
-	s := ServerConfig{Listen: "127.0.0.1", CertFile: "c", KeyFile: "k", ClientPin: "p", FECData: 10, FECParity: 0}
+	s := ServerConfig{Listen: "127.0.0.1", CertFile: "c", KeyFile: "k", ClientPin: "p", FECData: 10, FECParity: 0, PSK: testPSK}
 	if err := s.Normalize(); err != nil {
 		t.Fatalf("Normalize: %v", err)
 	}
@@ -33,10 +36,10 @@ func TestFECValidateErrors(t *testing.T) {
 		data, parity int
 		ok           bool
 	}{
-		{0, 0, true},    // defaults
-		{10, 0, true},   // disabled
-		{0, 3, false},   // parity without data
-		{-1, 0, false},  // negative data
+		{0, 0, true},     // defaults
+		{10, 0, true},    // disabled
+		{0, 3, false},    // parity without data
+		{-1, 0, false},   // negative data
 		{200, 57, false}, // sum > 256
 		{200, 56, true},  // sum == 256
 		{10, -1, false},
@@ -50,15 +53,15 @@ func TestFECValidateErrors(t *testing.T) {
 }
 
 func TestKCPWindowAndRateValidate(t *testing.T) {
-	c := ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", KCPWindow: 4}
+	c := ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", PSK: testPSK, KCPWindow: 4}
 	if err := c.Normalize(); err == nil {
 		t.Fatal("expected error for kcp_window < 16")
 	}
-	c = ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", TxRateKBps: -1}
+	c = ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", PSK: testPSK, TxRateKBps: -1}
 	if err := c.Normalize(); err == nil {
 		t.Fatal("expected error for negative tx_rate_kbps")
 	}
-	c = ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", FECData: 8, FECParity: 2, KCPWindow: 8192, TxRateKBps: 20000}
+	c = ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", PSK: testPSK, FECData: 8, FECParity: 2, KCPWindow: 8192, TxRateKBps: 20000}
 	if err := c.Normalize(); err != nil {
 		t.Fatalf("Normalize: %v", err)
 	}
@@ -70,7 +73,7 @@ func TestKCPWindowAndRateValidate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
-	if got.FECData != 8 || got.FECParity != 2 || got.KCPWindow != 8192 || got.TxRateKBps != 20000 {
+	if got.FECData != 8 || got.FECParity != 2 || got.KCPWindow != 8192 || got.TxRateKBps != 20000 || got.PSK != testPSK {
 		t.Fatalf("roundtrip lost new fields: %+v", got)
 	}
 }
@@ -81,5 +84,27 @@ func TestTxBytesPerSec(t *testing.T) {
 	}
 	if got := txBytesPerSec(0); got != 0 {
 		t.Fatalf("txBytesPerSec(0) = %d, want 0", got)
+	}
+}
+
+// TestPSKRequired checks that both configs reject a missing or malformed PSK.
+func TestPSKRequired(t *testing.T) {
+	bad := []string{"", "not-base64!!", "c2hvcnQ="} // empty, invalid base64, 5 bytes
+	for _, psk := range bad {
+		c := ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", PSK: psk}
+		if err := c.Normalize(); err == nil {
+			t.Fatalf("ClientConfig accepted bad psk %q", psk)
+		}
+		s := ServerConfig{Listen: "127.0.0.1", CertFile: "c", KeyFile: "k", ClientPin: "p", PSK: psk}
+		if err := s.Normalize(); err == nil {
+			t.Fatalf("ServerConfig accepted bad psk %q", psk)
+		}
+	}
+	gen, err := GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidatePSK(gen); err != nil {
+		t.Fatalf("GeneratePSK produced invalid psk: %v", err)
 	}
 }

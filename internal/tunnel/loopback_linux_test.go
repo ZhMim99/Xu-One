@@ -109,6 +109,7 @@ func runTunnelLoopback(t *testing.T, host string, fakePort int) {
 		ClientPin:   cPin,
 		MTU:         DefaultMTU,
 		MaxSessions: 4,
+		PSK:         testPSK,
 	}, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +134,7 @@ func runTunnelLoopback(t *testing.T, host string, fakePort int) {
 		ClientKey:   string(cKey),
 		SocksListen: socksAddr,
 		MTU:         DefaultMTU,
+		PSK:         testPSK,
 	}, logger)
 	if err != nil {
 		t.Fatal(err)

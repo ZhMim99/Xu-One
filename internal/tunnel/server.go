@@ -53,10 +53,13 @@ func newSmuxConfig() *smux.Config {
 // Server accepts FakeTCP/KCP sessions, authenticates them with pinned mutual
 // TLS 1.3 and proxies each smux stream to the requested TCP target.
 type Server struct {
-	cfg     ServerConfig
-	tlsConf *tls.Config
-	logger  *log.Logger
-	sem     chan struct{}
+	cfg          ServerConfig
+	tlsConf      *tls.Config
+	logger       *log.Logger
+	slots        *sessionSlots
+	block        kcp.BlockCrypt
+	synAuth      *synAuth
+	verifyIn     func([]byte) bool // authenticates inbound (client->server) KCP payloads
 
 	// AllowLocalTargets allows dialing loopback/private/link-local targets.
 	// It exists only for tests; never enable it on a real server.
@@ -80,10 +83,30 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	block, err := newKCPBlock(cfg.PSK, false)
+	if err != nil {
+		return nil, err
+	}
+	synAuth, err := newSynAuth(cfg.PSK)
+	if err != nil {
+		return nil, err
+	}
+	verifyIn, err := newPayloadVerifier(cfg.PSK, true)
+	if err != nil {
+		return nil, err
+	}
 	if logger == nil {
 		logger = log.New(os.Stdout, "", log.LstdFlags)
 	}
-	return &Server{cfg: cfg, tlsConf: tlsConf, logger: logger, sem: make(chan struct{}, cfg.MaxSessions)}, nil
+	return &Server{
+		cfg:       cfg,
+		tlsConf:   tlsConf,
+		logger:    logger,
+		slots:     newSessionSlots(cfg.MaxSessions),
+		block:     block,
+		synAuth:   synAuth,
+		verifyIn:  verifyIn,
+	}, nil
 }
 
 // Run listens on the FakeTCP port and serves until ctx is cancelled.
@@ -96,7 +119,11 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		ip = auto
 	}
-	pc, err := faketcp.Listen(ip, s.cfg.Port)
+	pc, err := faketcp.ListenWithOptions(ip, s.cfg.Port, faketcp.Options{
+		SynAuth:          s.synAuth,
+		VerifyPayload:    s.verifyIn,
+		ReplayProtection: true,
+	})
 	if err != nil {
 		return err
 	}
@@ -105,14 +132,14 @@ func (s *Server) Run(ctx context.Context) error {
 		pc.SetSendRate(txBytesPerSec(s.cfg.TxRateKBps))
 	}
 
-	ln, err := kcp.ServeConn(nil, s.cfg.FECData, s.cfg.FECParity, pc)
+	ln, err := kcp.ServeConn(s.block, s.cfg.FECData, s.cfg.FECParity, pc)
 	if err != nil {
 		return fmt.Errorf("kcp serve: %w", err)
 	}
 	defer ln.Close()
 
-	s.logger.Printf("listening on %s (FakeTCP, KCP stream mode fec=%d/%d window=%d mtu=%d, TLS 1.3 mutual pinning, smux v2, tx_rate=%dkbps)",
-		pc.LocalAddr(), s.cfg.FECData, s.cfg.FECParity, s.cfg.KCPWindow, s.cfg.MTU, s.cfg.TxRateKBps)
+	s.logger.Printf("listening on %s (FakeTCP+SYN-HMAC, KCP stream mode XChaCha20-Poly1305 fec=%d/%d window=%d mtu=%d, TLS 1.3 mutual pinning, smux v2, tx_rate=%dkbps, auth_timeout=%s)",
+		pc.LocalAddr(), s.cfg.FECData, s.cfg.FECParity, s.cfg.KCPWindow, s.cfg.MTU, s.cfg.TxRateKBps, authTimeout)
 	stop := make(chan struct{})
 	go func() {
 		select {
@@ -134,17 +161,15 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 			return fmt.Errorf("kcp accept: %w", err)
 		}
-		select {
-		case s.sem <- struct{}{}:
-		default:
-			s.logger.Printf("session limit reached (%d), rejecting %s", s.cfg.MaxSessions, sess.RemoteAddr())
+		// Take a session slot, evicting the oldest unauthenticated session when
+		// the limit is reached; only fully authenticated sessions cause a
+		// rejection.
+		if !s.slots.acquire(sess) {
+			s.logger.Printf("session limit reached (%d authenticated sessions), rejecting %s", s.cfg.MaxSessions, sess.RemoteAddr())
 			_ = sess.Close()
 			continue
 		}
-		go func() {
-			defer func() { <-s.sem }()
-			s.handleSession(sess)
-		}()
+		go s.handleSession(sess)
 	}
 }
 
@@ -158,25 +183,29 @@ func (s *Server) statsLoop(ctx context.Context, pc *faketcp.PacketConn) {
 		case <-t.C:
 			st := pc.Stats()
 			ks := readKCPSnmp()
-			s.logger.Printf("stats peers=%d rx_seg=%d tx_seg=%d rx_bytes=%d tx_bytes=%d rx_dropped=%d rst=%d tx_err=%d sessions=%d/%d | kcp retrans=%d lost=%d fec_recovered=%d fec_errs=%d in_seg=%d out_seg=%d",
-				st.Peers, st.RxSegments, st.TxSegments, st.RxBytes, st.TxBytes, st.RxDropped, st.RxRST, st.TxErrors, len(s.sem), s.cfg.MaxSessions,
-				ks.RetransSegs, ks.LostSegs, ks.FECRecovered, ks.FECErrs, ks.InSegs, ks.OutSegs)
+			goro, heap := runtimeStats()
+			s.logger.Printf("stats peers=%d rx_seg=%d tx_seg=%d rx_bytes=%d tx_bytes=%d rx_dropped=%d rx_replay=%d rx_bad_auth=%d rst=%d tx_err=%d syn_ok=%d syn_evicted=%d syn_rejected=%d syn_auth_fail=%d sessions=%d/%d | kcp retrans=%d lost=%d fec_recovered=%d fec_errs=%d bad_crypto=%d in_seg=%d out_seg=%d | goroutines=%d heap_mb=%.1f",
+				st.Peers, st.RxSegments, st.TxSegments, st.RxBytes, st.TxBytes, st.RxDropped, st.RxReplay, st.RxBadAuth, st.RxRST, st.TxErrors,
+				st.SynOK, st.SynEvicted, st.SynRejected, st.SynAuthFail, s.slots.inUse(), s.cfg.MaxSessions,
+				ks.RetransSegs, ks.LostSegs, ks.FECRecovered, ks.FECErrs, ks.BadCrypto, ks.InSegs, ks.OutSegs, goro, heap)
 		}
 	}
 }
 
 func (s *Server) handleSession(kc *kcp.UDPSession) {
 	configureKCP(kc, s.cfg.MTU, s.cfg.KCPWindow)
+	defer s.slots.release(kc)
 	defer kc.Close()
 	remote := kc.RemoteAddr().String()
 
 	tlsConn := tls.Server(kc, s.tlsConf)
-	_ = tlsConn.SetDeadline(time.Now().Add(20 * time.Second))
+	_ = tlsConn.SetDeadline(time.Now().Add(authTimeout))
 	if err := tlsConn.Handshake(); err != nil {
 		s.logger.Printf("session %s: TLS handshake failed: %v", remote, err)
 		return
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
+	s.slots.markAuthenticated(kc)
 
 	sm, err := smux.Server(tlsConn, newSmuxConfig())
 	if err != nil {

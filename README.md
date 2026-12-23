@@ -4,7 +4,7 @@ SOCKS5 代理隧道：**本机 SOCKS5 → smux 多路复用 → TLS 1.3（双向
 
 - 服务端：Debian 11 x86_64（systemd + iptables/ip6tables），支持 IPv4 与 IPv6 双栈监听，raw `ip6:tcp` / `ip4:tcp` 套接字。
 - 客户端：Windows 10/11 x64（WinDivert 2.2.2），也可以直接在 FlClash 中作为本地 SOCKS5 节点使用（`xu-one-clash.yaml` 已随安装器生成）。
-- 依赖库：`github.com/xtaci/kcp-go/v5 v5.6.70`、`github.com/xtaci/smux v1.5.63`、Go 标准库 `crypto/tls`；Go 1.24.x。**没有自创任何加密算法**：认证与机密性来自 Go 标准库 TLS 1.3（ECDSA P-256 自签证书 + SHA-256 证书 pin + 双向 client/server 证书校验）。
+- 依赖库：`github.com/xtaci/kcp-go/v5 v5.6.70`、`github.com/xtaci/smux v1.5.63`、`golang.org/x/crypto v0.47.0`（`chacha20poly1305` XChaCha20-Poly1305）、Go 标准库 `crypto/tls` / `crypto/hkdf` / `crypto/hmac`；Go 1.24.x。**没有自创任何加密算法**：KCP 层用 XChaCha20-Poly1305 AEAD（`kcp.NewAEADCrypt`）+ 预共享密钥（PSK）派生的双向独立密钥；应用层用 Go 标准库 TLS 1.3（ECDSA P-256 自签证书 + SHA-256 证书 pin + 双向 client/server 证书校验）；SYN 预认证用标准库 HMAC-SHA256。
 
 > 仅用于你拥有或获得授权的网络与设备。FakeTCP 会发送真实 TCP 报文；服务端需要 root（raw socket），客户端需要管理员（WinDivert）。
 
@@ -29,16 +29,24 @@ Xu-One/
 │   │   ├── transport_windows.go      # Windows WinDivert 2.2 收发（客户端）
 │   │   ├── segment_test.go           # 纯单测
 │   │   ├── pacer_test.go             # 匀速发包（pacing）单测
+│   │   ├── replay.go / replay_test.go        # 有限窗口重放缓存及其单测
+│   │   ├── flood_test.go             # SYN 洪水/垃圾载荷/半开淘汰/重置/重放单测
 │   │   └── loopback_linux_test.go    # 回环集成测试（需要 CAP_NET_RAW）
 │   └── tunnel/
-│       ├── config.go                 # 配置结构（含 FEC/窗口/限速）、bundle 编解码
-│       ├── stats.go                  # KCP 全局计数器快照（重传/丢包/FEC 恢复）
+│       ├── config.go                 # 配置结构（含 FEC/窗口/限速/PSK）、bundle 编解码
+│       ├── crypt.go                  # PSK → HKDF → 方向密钥 XChaCha20-Poly1305、PayloadVerifier、SYN HMAC 预认证
+│       ├── slots.go                  # 服务端会话名额（优先淘汰未认证会话）
+│       ├── stats.go                  # KCP 全局计数器快照（重传/丢包/FEC 恢复/bad_crypto）+ 运行统计
 │       ├── certs.go                  # 证书生成、pin、双向 TLS 配置
 │       ├── proto.go                  # 目标地址请求编码、双向转发
 │       ├── server.go                 # 服务端：KCP → TLS → smux → 拨号目标（SSRF 防护）
 │       ├── client.go                 # 客户端：SOCKS5 → smux → TLS → KCP → FakeTCP
-│       ├── config_test.go            # 配置归一化 / FEC 校验 / 限速换算单测
+│       ├── config_test.go            # 配置归一化 / FEC 校验 / 限速换算 / PSK 校验单测
+│       ├── crypt_test.go             # 方向密钥/反射/错误 PSK/篡改/SYN 预认证单测
+│       ├── slots_test.go             # 会话名额淘汰单测
 │       ├── tunnel_test.go            # 纯单测（bundle / 请求编码 / mTLS 双向 pin）
+│       ├── v03_linux_test.go         # Linux 回环：洪泛中合法连接、服务端重启自动恢复、错误 PSK
+│       ├── bench_linux_test.go       # 吞吐基准（XU_BENCH_MB 门控）
 │       └── loopback_linux_test.go    # 端到端回环测试（IPv4 + IPv6，需要 CAP_NET_RAW）
 ├── scripts/
 │   ├── install-server.sh             # 服务端一键安装 / 卸载 / 打印 bundle
@@ -57,7 +65,9 @@ Xu-One/
 | 层 | 内容 |
 |---|---|
 | 传输 | FakeTCP：真实 TCP 报文（SYN/SYN-ACK/ACK/PSH/ACK/FIN、选项 MSS=1440/SACK/时间戳/窗口缩放），由原始套接字（Linux）或 WinDivert（Windows）直接收发；内核 TCP 栈不参与 |
-| 可靠性 | KCP（`kcp-go v5.6.70`，stream 模式，MTU 1200，NoDelay(1,20,2,1)，窗口 4096/4096，**FEC 10 数据 + 3 校验**，无 block crypt） |
+| 可靠性 | KCP（`kcp-go v5.6.70`，stream 模式，MTU 1200，NoDelay(1,20,2,1)，窗口 4096/4096，**FEC 10 数据 + 3 校验**） |
+| KCP 加密 / 防重放 | **v0.3.0 起**：预共享密钥 `psk`（base64 的 32 字节随机数，两端一致）经 HKDF-SHA256 派生两把方向密钥（`client-to-server` / `server-to-client` 的 info 不同），用 `kcp.NewAEADCrypt` 的 XChaCha20-Poly1305（24 字节随机 nonce/包，16 字节 tag）；两端各自 Seal=出方向、Open=入方向，反射回发送端的包解不开。FakeTCP 层另有**有限窗口**的重复包缓存（最近 8192 个载荷的 SHA-256 前 16 字节，仅内存、重启丢失，只是缓解，不是安全边界） |
+| 握手状态管理 | **v0.3.0 起**：SYN 的 ISN 带无状态预认证（低 16 位 = 截断 HMAC-SHA256(synKey, 30s 时间窗 ‖ 高 16 位随机数)），校验失败不分配状态、不回包；peer 只有收到通过 AEAD 校验的载荷才转 `established`；半开超时 6s（FIFO，名额满时先淘汰最老的半开 peer，已建立的不淘汰），established 空闲 60s 清理；会话名额满时优先关闭未完成认证（10s 内未完成 TLS 握手）的会话 |
 | 认证 + 加密 | TLS 1.3（`MinVersion=TLS1.3`），双方各持一张自签 ECDSA P-256 证书（10 年）；服务端 `RequireAnyClientCert` + 校验客户端证书 SHA-256 pin；客户端 `InsecureSkipVerify` + `VerifyPeerCertificate` 校验服务端证书 SHA-256 pin（pin 即信任锚，来自 `xuone-keygen`） |
 | 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，MaxReceiveBuffer 16MB，MaxStreamBuffer 2MB |
 | 抗突发 | FakeTCP `inboxSize` 8192 个报文；可选 `tx_rate_kbps` 在两端的 FakeTCP 发送路径做匀速限速（pacing，默认 0=不限）；每 5 秒打印一次 KCP 重传/丢包/FEC 恢复与 `rx_dropped` |
@@ -81,6 +91,7 @@ Xu-One/
 | Go | 1.24.x（go.mod `go 1.24.0`） | 本机验证用 Go 1.24.3 |
 | `github.com/xtaci/kcp-go/v5` | v5.6.70 | 要求 go >= 1.24.0 |
 | `github.com/xtaci/smux` | v1.5.63 | 要求 go >= 1.24.0 |
+| `golang.org/x/crypto` | v0.47.0 | 仅用 `chacha20poly1305`（XChaCha20-Poly1305）；HKDF/HMAC 用 Go 1.24 标准库 |
 | WinDivert | 2.2.2-A（x64） | LGPLv3，原样随 Windows 客户端 zip 分发，附 `LICENSE-WinDivert.txt` |
 
 Go 模块代理：国内环境可 `go env -w GOPROXY=https://goproxy.cn,direct`。
@@ -289,6 +300,73 @@ kcp stats retrans=... lost=... fec_recovered=... fec_errs=... rx_dropped=... in_
 
 ---
 
+## 8.2 v0.3.0：稳定与安全（只做稳定与安全，不加新功能）
+
+### 配置新增字段 `psk`（破坏性变更，两端必须同时升级）
+
+```json
+"psk": "<base64(32 字节随机数)>"
+```
+
+- `xuone-keygen` 不带 `-psk` 时：若 `<dir>/config.json` 已有合法 `psk` 则沿用（改 FEC/窗口等参数重跑不会踢掉旧客户端），否则自动生成一个写入服务端 config.json 与 `client-bundle.txt`；也可用 `-psk '<base64 32字节>'` 指定。bundle 里已包含 `psk`，升级后需把新 bundle 重新交给 Windows 客户端（`install-client.ps1 -Bundle ...`）。
+- 缺少或不合法的 `psk` 时两端启动即报错 `config: psk is empty` / `config: psk must decode to 32 bytes`，不会以明文 KCP 运行。
+- `install-server.sh` 检测到旧 config 没有 `psk` 字段会自动重跑 keygen（保留证书、生成新 psk 和新 bundle）并重启服务；`install-client.ps1` 要求 bundle / 已有 config 带 `psk`。
+
+### 7 条设计要点
+
+1. **先认证再 established**：服务端 `faketcp` peer 默认半开；只有收到非空载荷且 `VerifyPayload`（用入方向密钥 Open XChaCha20-Poly1305 成功）才转 established 并移出半开队列。垃圾载荷/空 ACK 不改 `lastSeen`，peer 保持 6s 半开超时并优先被淘汰。
+2. **无状态 SYN 预认证**：`ISN = nonce(16bit) << 16 | tag(16bit)`，`tag = BE16(HMAC-SHA256(synKey, "xu-one syn-hmac-sha256 v1" || BE32(floor(unix/30)) || BE16(nonce))[:2])`，`synKey = HKDF-SHA256(psk, "xu-one syn-hmac-sha256 v1")`。失败只累加 `syn_auth_fail`，不建 peer、不回包、不占名额。
+   - 误通过概率：单次盲猜 `2^-16 ≈ 1.5e-5`；即使通过了也只能得到 6s 半开 peer（满了先被淘汰），没有 PSK 就无法发出能通过 AEAD 的载荷，**永远不能 established**。
+   - 时钟偏差容忍：窗口 30s，服务端接受 `w-1, w, w+1` 三个窗口，两端时钟差 ≤ ±30s 均可（单个 token 在生成后约 60–90s 内有效）。
+   - 旁路观察者重放：抓到合法 SYN 在有效窗口内重放会被接受 → 分配一个半开 peer 并向源地址回一个 SYN|ACK（轻微放大），不能建立会话、不能解密任何数据；若命中已建立的同一四元组则按第 4 点重置为新半开（详见下）。
+3. **方向密钥**：HKDF 用不同 info 派生 `c2s` / `s2c` 两把 32 字节密钥；`directionalAEAD` 包装后传给 `kcp.NewAEADCrypt`（客户端 Seal=c2s/Open=s2c，服务端反之），把服务端的包反射回服务端（或反之）会解密失败，不会形成反射环路。AEAD 失败在 kcp-go 里计入 `DefaultSnmp.InCsumErrors`，日志显示为 `bad_crypto`。
+4. **已建立 peer 收到新 ISN 的合法 SYN**：立即重置为新半开状态（新 iss、`rcvNxt=seq+1`、`createdAt=now`、移到 FIFO 尾）并回 SYN|ACK——客户端重启复用源端口时不会卡住；FakeTCP 载荷投递不校验序号一致性，所以旧 KCP 会话不受影响。未通过预认证的 SYN、以及半开状态下的重传 SYN（相同 ISN）都不改任何时间戳，**不会续期**。
+   - 残余限制（如实说明）：客户端重启并复用源端口时，服务端 kcp-go `Listener` 内旧会话仍按 `remote addr` 存在且 conv 不匹配会丢弃新包，直到旧会话 smux keepalive 超时（30s）；客户端 TLS 握手超时 10s 后会自动换随机源端口重试（配合 2s 重试间隔，一般 ~12–22s 内恢复；源端口范围 10000 个，碰撞概率约 1/10000）。
+5. **重放缓存只是有限窗口的缓解**：记录最近 8192 个入站载荷的 SHA-256 前 16 字节，仅在内存、单 goroutine 使用、重启清空；更早的载荷被淘汰后不再检出（KCP 自身序号去重和 TLS 1.3 记录层仍会丢弃重复明文）。它依赖 AEAD 每包随机 nonce 使合法密文永不重复。
+6. **测试**：`faketcp/flood_test.go`（伪造 SYN 洪水零状态零回包、SYN+垃圾载荷不能 established、半开淘汰与扫除、重传 SYN 不续期、已建立 peer 被新合法 SYN 重置且旧载荷可再建立、满员全 established 时拒绝新 SYN、重放丢弃）、`faketcp/replay_test.go`、`tunnel/crypt_test.go`（方向密钥/反射/错误 PSK/篡改/PayloadVerifier/SYN 预认证）、`tunnel/slots_test.go`（优先淘汰未认证会话）、`tunnel/v03_linux_test.go`（真实 raw socket 洪泛期间合法客户端能连上、服务端重启后客户端自动恢复、错误 PSK 无法建链且 `syn_auth_fail>0`）。
+7. **netem 吞吐对比**（真机或带 `sch_netem` 的内核；本轮云主机内核无 netem 模块，实际只在 `unshare -Urn` 里用 iptables statistic 做了 0% / 5% / 10% 丢包对比，如实记录在 §11）：
+
+```bash
+# Debian，root；在独立网络命名空间里做，避免影响真实流量
+unshare -Urn sh -c '
+  ip link set lo up
+  tc qdisc add dev lo root netem limit 20000 delay 100ms 10ms loss 5%
+  XU_BENCH_MB=16 XU_BENCH_RUNS=3 go test ./internal/tunnel -run TestThroughputBench -v -count=1 -timeout 900s
+'
+# 撤销：tc qdisc del dev lo root    （或直接退出命名空间）
+# 10% 丢包把 loss 5% 改成 loss 10%；无延迟档位去掉 delay 参数
+```
+
+### 超时与统计
+
+- 半开 FakeTCP peer 超时 6s；已建立 peer 空闲 60s 清理；KCP 会话未完成 TLS 1.3 握手 10s 超时（客户端握手超时同为 10s）；连接名额满时先关闭最老的未认证会话（等待其释放 <=1s），全部已认证才拒绝新会话。
+- 两端每 5 秒日志新增字段：
+  - 服务端：`rx_replay`、`rx_bad_auth`、`syn_ok`、`syn_evicted`、`syn_rejected`、`syn_auth_fail`、`bad_crypto`、`goroutines`、`heap_mb`（仍含 `rx_dropped`、`retrans/lost/fec_recovered/fec_errs`、`sessions=use/max`）。
+  - 客户端：`rx_replay`、`rx_bad_auth`、`bad_crypto`、`goroutines`、`heap_mb`（仍含 `rx_dropped`、`retrans/lost/fec_recovered/fec_errs/srtt_ms/rto_ms`）。
+
+### 长时间运行观测（本轮不做 pprof）
+
+```bash
+# Debian，root
+journalctl -u xu-one -f | grep --line-buffered 'stats '          # 看 goroutines / heap_mb / sessions / peers / bad_crypto 趋势
+systemctl status xu-one --no-pager                              # Memory 行
+pid=$(systemctl show -p MainPID --value xu-one); grep -E 'VmRSS|Threads' /proc/$pid/status
+ps -o pid,rss,vsz,etime,nlwp -p $pid                            # RSS/虚拟内存/运行时长/线程数
+ls /proc/$pid/fd | wc -l                                        # fd 数（稳定不增长）
+ip -6 neigh show | wc -l                                        # 邻居表规模
+```
+
+```powershell
+# Windows，管理员 PowerShell
+Get-Process xuone-client | Select-Object Id,WS,PM,Handles,CPU,StartTime   # 工作集/句柄/CPU
+Get-Counter '\Process(xuone-client)\Thread Count'                        # 线程数
+Get-NetTCPConnection -OwningProcess (Get-Process xuone-client).Id        # 本机连接数
+```
+
+判断标准：持续跑数小时后 `goroutines`、`heap_mb`、`sessions`、fd 数应围绕基线小幅波动而不是单调上涨；客户端日志里 `goroutines` 应稳定（每 SOCKS5 连接/流一个 goroutine，流关闭后回收）。
+
+---
+
 ## 9. 常见错误排查
 
 | 现象 | 可能原因 | 验证方法 | 处理 |
@@ -304,6 +382,10 @@ kcp stats retrans=... lost=... fec_recovered=... fec_errs=... rx_dropped=... in_
 | 开了 FlClash TUN 就断 | TUN 把去服务器的包抓回代理，形成环路 | `Get-NetRoute -AddressFamily IPv6 -DestinationPrefix "<server>/128"` | 重跑 `install-client.ps1 -Bundle ...`（会补路由），或手动 `New-NetRoute` |
 | 页面部分资源失败 / 视频卡 | 服务器是 IPv6-only，纯 IPv4 的站点/节点不可达 | 服务器 `curl -4 -m 5 https://www.google.com` 返回 000 | 见 §10 |
 | `certificate pin mismatch` | 中间人、连到别的服务器、或 bundle 过期 | 对比 `/etc/xu-one/keygen.out` 中的 pin | 重新分发 bundle |
+| 启动报 `config: psk is empty` / `psk must decode to 32 bytes` | 旧版（v0.2.0）config 没有 `psk`，或手改坏了 | 看 `config.json` 是否有 `psk` | 服务端重跑 `xuone-keygen -dir /etc/xu-one ...`（自动生成 psk）或 `install-server.sh`；客户端用新 bundle 重跑 `install-client.ps1 -Bundle ...` |
+| 客户端一直 `handshake ... timed out`，服务端日志 `syn_auth_fail` 快速增长 | 两端 `psk` 不一致（只升级了一端 / 客户端仍用旧 config），或两端时钟差超过 30s | 对比两端 `psk` 前几个字符；对时 `timedatectl` | 两端使用同一 psk / 新 bundle；同步时钟（NTP） |
+| 日志 `bad_crypto` 持续增长但无正常流量 | 老版本客户端（无 AEAD 的包）或有人在探测；或 psk 不一致（但预认证已先挡掉） | 确认所有客户端已升级 | 全部升级到 v0.3.0；`bad_crypto` 只是计数，不影响正常会话 |
+| 日志 `rx_replay` 增长 | 重复密文被有限窗口重放缓存丢弃（正常应为 0；增长说明有重放或链路重复投递） | 观察是否持续增长 | 持续增长时考虑更换 `psk` |
 
 ---
 
@@ -343,3 +425,4 @@ kcp stats retrans=... lost=... fec_recovered=... fec_errs=... rx_dropped=... in_
 - 阶段 1：FakeTCP 传输层（Linux raw socket 服务端 + Windows WinDivert 客户端 + 回环测试）。
 - 阶段 2+3：KCP + smux + TLS 1.3 双向 pin + SOCKS5 本机代理 + 服务端 SSRF 防护（本仓库当前状态）。
 - 阶段 4（已做一部分）：性能调优——KCP FEC（默认 10/3，两端可配）、KCP 窗口 4096、smux 缓冲 16MB/2MB、FakeTCP inbox 8192、5 秒 KCP/FakeTCP 统计、FakeTCP 发送匀速限速（`tx_rate_kbps`）。
+- 阶段 5（v0.3.0）：只做稳定与安全——握手状态管理（SYN 预认证、先 AEAD 认证再 established、6s/10s/60s 超时、名额满先淘汰未认证）、KCP 层 PSK XChaCha20-Poly1305 双向独立密钥、有限窗口重放缓存、补充洪水/错误密钥/重放/重启恢复测试、长跑观测日志字段。回退：服务器保留 `xuone-server.v0.2.0.bak` + `config.json.v0.2.0.bak`，客户端保留 `xuone-client.v0.2.0.exe` 与 `client-v020.zip`（v0.2.0 无 psk，回退需同时回退两端）。

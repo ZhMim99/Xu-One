@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -20,10 +19,15 @@ import (
 
 // TestThroughputBench measures single-stream upload throughput through the
 // whole stack (SOCKS5 -> smux -> TLS 1.3 -> KCP (FEC 10/3, window 4096) ->
-// FakeTCP) on loopback, optionally under tc netem loss/delay applied to the
-// loopback interface by the caller. It is skipped unless XU_BENCH_MB is set.
+// FakeTCP) on loopback, typically under artificial loss installed with
+// iptables -m statistic by the caller. It is skipped unless XU_BENCH_MB is set.
 //
 //	XU_BENCH_MB=16 XU_BENCH_RUNS=3 go test ./internal/tunnel -run TestThroughputBench -v
+//
+// The sender is credit-limited: after every 256 KiB block it waits for one
+// ack byte from the sink. That keeps in-flight data small enough for the
+// in-process loopback test (no raw-socket buffer overflow bursts) while still
+// exercising KCP loss recovery.
 //
 // Output line: BENCH mb=<n> run=<i> seconds=<s> throughput_mb_s=<v> cpu_s=<c>
 func TestThroughputBench(t *testing.T) {
@@ -46,14 +50,14 @@ func TestThroughputBench(t *testing.T) {
 
 	logger := log.New(io.Discard, "", 0)
 
-	// Sink target on the server side: accepts one TCP connection at a time,
-	// discards data and counts the bytes it received.
+	// Sink target on the server side: reads data, discards it and sends one
+	// ack byte back per 256 KiB received.
+	const blockSize = 256 << 10
 	sinkLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sinkLn.Close()
-	var received atomic.Int64
 	go func() {
 		buf := make([]byte, 64<<10)
 		for {
@@ -63,10 +67,18 @@ func TestThroughputBench(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
+				var unacked int64
+				var ack [1]byte
 				for {
 					n, err := c.Read(buf)
 					if n > 0 {
-						received.Add(int64(n))
+						unacked += int64(n)
+						for unacked >= blockSize {
+							if _, werr := c.Write(ack[:]); werr != nil {
+								return
+							}
+							unacked -= blockSize
+						}
 					}
 					if err != nil {
 						return
@@ -109,6 +121,7 @@ func TestThroughputBench(t *testing.T) {
 		ClientPin:   cPin,
 		MTU:         DefaultMTU,
 		MaxSessions: 4,
+		PSK:         testPSK,
 	}, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -131,6 +144,7 @@ func TestThroughputBench(t *testing.T) {
 		ClientKey:   string(cKey),
 		SocksListen: socksAddr,
 		MTU:         DefaultMTU,
+		PSK:         testPSK,
 	}, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +167,6 @@ func TestThroughputBench(t *testing.T) {
 		c, err := socksConnect(socksAddr, sinkAddr)
 		if err == nil {
 			_ = c.Close()
-			received.Store(0)
 			break
 		}
 		if time.Now().After(deadline) {
@@ -164,7 +177,8 @@ func TestThroughputBench(t *testing.T) {
 	}
 
 	total := int64(mb) << 20
-	chunk := make([]byte, 256<<10)
+	blocks := int(total / blockSize)
+	chunk := make([]byte, blockSize)
 	for i := range chunk {
 		chunk[i] = byte(i * 31)
 	}
@@ -175,24 +189,18 @@ func TestThroughputBench(t *testing.T) {
 			t.Fatalf("run %d: socks connect: %v", run, err)
 		}
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
-		received.Store(0)
 
 		var ru0, ru1 syscall.Rusage
 		_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru0)
 		start := time.Now()
-		go func() {
-			for sent := int64(0); sent < total; sent += int64(len(chunk)) {
-				if _, err := conn.Write(chunk); err != nil {
-					return
-				}
+		var ack [1]byte
+		for b := 0; b < blocks; b++ {
+			if _, err := conn.Write(chunk); err != nil {
+				t.Fatalf("run %d block %d: write: %v", run, b, err)
 			}
-		}()
-		for received.Load() < total {
-			if time.Since(start) > 4*time.Minute {
-				_ = conn.Close()
-				t.Fatalf("run %d: timeout, received %d/%d bytes", run, received.Load(), total)
+			if _, err := io.ReadFull(conn, ack[:]); err != nil {
+				t.Fatalf("run %d block %d: read ack: %v", run, b, err)
 			}
-			time.Sleep(5 * time.Millisecond)
 		}
 		elapsed := time.Since(start)
 		_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru1)

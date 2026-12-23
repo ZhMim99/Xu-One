@@ -129,7 +129,10 @@ fetch_bin "xuone-keygen-linux-${ARCH}" "$BIN_DIR/xuone-keygen"
 # ---- keys, config, client bundle ------------------------------------------
 mkdir -p "$CONF_DIR"
 chmod 0700 "$CONF_DIR"
-if [ ! -f "$CONF_DIR/config.json" ] || [ "$ROTATE_KEYS" = 1 ]; then
+# Run keygen when there is no config yet, on --rotate-keys, or when an older
+# config (v0.2.0) has no psk field yet (v0.3.0 requires a PSK). keygen keeps
+# existing certificates and, on upgrade, generates a new psk and bundle.
+if [ ! -f "$CONF_DIR/config.json" ] || [ "$ROTATE_KEYS" = 1 ] || ! grep -q '"psk"' "$CONF_DIR/config.json"; then
   log "generating certificates, config and client bundle (xuone-keygen)"
   kg_args=(-dir "$CONF_DIR" -port "$PORT" -socks "$SOCKS")
   [ -n "$LISTEN_IP" ] && kg_args+=(-listen "$LISTEN_IP")

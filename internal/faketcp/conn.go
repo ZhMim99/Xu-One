@@ -9,6 +9,7 @@
 package faketcp
 
 import (
+	"container/list"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -34,12 +35,51 @@ const (
 	pacedOverhead = 40
 )
 
-// MaxPeers bounds how many remote endpoints a listener tracks at once.
+// MaxPeers is the default upper bound on how many remote endpoints a listener
+// tracks at once.
 const MaxPeers = 1024
 
-// PeerIdleTimeout is how long a server-side peer may stay silent before its
-// state is dropped. Basic hygiene for stage 1; real keepalive is stage 4.
+// HalfOpenTimeout is how long a peer may stay half-open (SYN answered with
+// SYN|ACK, but no authenticated payload received yet) before it is swept.
+// The lifetime is measured from the SYN that created the state and is never
+// extended by retransmitted or ignored SYNs.
+const HalfOpenTimeout = 6 * time.Second
+
+// PeerIdleTimeout is how long an established peer may stay silent before its
+// state is dropped.
 const PeerIdleTimeout = 60 * time.Second
+
+// SynAuth is the stateless SYN pre-authentication hook. When configured, a
+// SYN is only answered (and only allocates state) if VerifyISN accepts the
+// client's initial sequence number. The server keeps no state for rejects.
+type SynAuth interface {
+	// MakeISN returns a SYN sequence number valid around now.
+	MakeISN(now time.Time) uint32
+	// VerifyISN reports whether isn is an acceptable SYN sequence number now.
+	VerifyISN(isn uint32, now time.Time) bool
+}
+
+// Options configures a PacketConn.
+type Options struct {
+	// SynAuth enables stateless SYN pre-authentication (server side) and
+	// generation of authenticated SYN sequence numbers (client side).
+	SynAuth SynAuth
+	// VerifyPayload, when non-nil, is consulted for payload segments coming
+	// from a half-open peer. The peer only becomes established after one
+	// payload passes this check (e.g. AEAD authentication); unauthenticated
+	// payloads are dropped and the peer stays half-open. When nil any
+	// payload establishes the peer (unauthenticated transport mode, tests).
+	VerifyPayload func(payload []byte) bool
+	// ReplayProtection enables the bounded duplicate-payload cache. Only
+	// meaningful together with AEAD (see replay.go).
+	ReplayProtection bool
+	// MaxPeers overrides MaxPeers when > 0.
+	MaxPeers int
+	// HalfOpenTimeout overrides HalfOpenTimeout when > 0.
+	HalfOpenTimeout time.Duration
+	// PeerIdleTimeout overrides PeerIdleTimeout when > 0.
+	PeerIdleTimeout time.Duration
+}
 
 var (
 	// ErrNoPeer is returned by WriteTo for an address that has no handshake state.
@@ -63,11 +103,14 @@ type transport interface {
 
 // peer is the fake TCP state of one remote endpoint. All fields are guarded by PacketConn.mu.
 type peer struct {
-	raddr    netip.AddrPort
-	iss      uint32 // our initial sequence number
-	sndNxt   uint32 // next sequence number we will put on the wire
-	rcvNxt   uint32 // next sequence number we expect from the peer (sent as ack)
-	lastSeen time.Time
+	raddr       netip.AddrPort
+	iss         uint32 // our initial sequence number
+	sndNxt      uint32 // next sequence number we will put on the wire
+	rcvNxt      uint32 // next sequence number we expect from the peer (sent as ack)
+	lastSeen    time.Time
+	createdAt   time.Time // when the current SYN created/reset the state
+	established bool      // true only after an authenticated payload was received
+	halfElem    *list.Element // element in PacketConn.halfOpen while !established
 }
 
 type datagram struct {
@@ -86,7 +129,11 @@ type Stats struct {
 	rxRST       atomic.Uint64 // RST from a real kernel or a middlebox; ignored
 	txErrors    atomic.Uint64
 	synOK       atomic.Uint64
-	synRejected atomic.Uint64 // MaxPeers reached
+	synRejected atomic.Uint64 // MaxPeers reached and nothing evictable
+	synAuthFail atomic.Uint64 // SYN rejected by stateless pre-auth (no state, no reply)
+	synEvicted  atomic.Uint64 // half-open peers evicted to admit a new SYN
+	rxBadAuth   atomic.Uint64 // payload from a half-open peer failed VerifyPayload
+	rxReplay    atomic.Uint64 // duplicate payload dropped by the replay cache
 }
 
 // StatsSnapshot is a plain-value copy of the counters for logging.
@@ -102,6 +149,10 @@ type StatsSnapshot struct {
 	TxErrors    uint64
 	SynOK       uint64
 	SynRejected uint64
+	SynAuthFail uint64
+	SynEvicted  uint64
+	RxBadAuth   uint64
+	RxReplay    uint64
 }
 
 // sendPacer spreads outgoing segments evenly in time (bytes per second).
@@ -147,6 +198,15 @@ type PacketConn struct {
 	closed bool
 	pacer  sendPacer
 
+	// Handshake / resource hygiene (set at construction, immutable afterwards).
+	maxPeers        int
+	halfOpenTimeout time.Duration
+	peerIdleTimeout time.Duration
+	halfOpen        *list.List // *peer entries in createdAt order (oldest at front)
+	synAuth         SynAuth
+	verifyPayload   func([]byte) bool
+	replay          *replayCache // nil = disabled; used only from readLoop
+
 	in   chan datagram
 	done chan struct{}
 	once sync.Once
@@ -162,17 +222,35 @@ type PacketConn struct {
 	stats Stats
 }
 
-func newPacketConn(role int, tr transport, local *net.UDPAddr, remote netip.AddrPort, isn uint32) *PacketConn {
+func newPacketConn(role int, tr transport, local *net.UDPAddr, remote netip.AddrPort, isn uint32, opts Options) *PacketConn {
 	c := &PacketConn{
-		tr:        tr,
-		role:      role,
-		local:     local,
-		remote:    remote,
-		isn:       isn,
-		peers:     make(map[netip.AddrPort]*peer),
-		in:        make(chan datagram, inboxSize),
-		done:      make(chan struct{}),
-		rdlNotify: make(chan struct{}),
+		tr:              tr,
+		role:            role,
+		local:           local,
+		remote:          remote,
+		isn:             isn,
+		peers:           make(map[netip.AddrPort]*peer),
+		halfOpen:        list.New(),
+		maxPeers:        MaxPeers,
+		halfOpenTimeout: HalfOpenTimeout,
+		peerIdleTimeout: PeerIdleTimeout,
+		synAuth:         opts.SynAuth,
+		verifyPayload:   opts.VerifyPayload,
+		in:              make(chan datagram, inboxSize),
+		done:            make(chan struct{}),
+		rdlNotify:       make(chan struct{}),
+	}
+	if opts.MaxPeers > 0 {
+		c.maxPeers = opts.MaxPeers
+	}
+	if opts.HalfOpenTimeout > 0 {
+		c.halfOpenTimeout = opts.HalfOpenTimeout
+	}
+	if opts.PeerIdleTimeout > 0 {
+		c.peerIdleTimeout = opts.PeerIdleTimeout
+	}
+	if opts.ReplayProtection {
+		c.replay = newReplayCache(replayWindowSize)
 	}
 	if role == roleClient {
 		c.hsCh = make(chan uint32, 4)
@@ -181,10 +259,10 @@ func newPacketConn(role int, tr transport, local *net.UDPAddr, remote netip.Addr
 	return c
 }
 
-// Listen opens a listening fake TCP endpoint on ip:port. The server must pass
-// the address that is actually configured on its NIC (never 0.0.0.0 / ::).
+// listen opens a listening fake TCP endpoint on ip:port. The server must pass the
+// address that is actually configured on its NIC (never 0.0.0.0 / ::).
 // Both IPv4 and IPv6 addresses are supported.
-func listen(ip netip.Addr, port int) (*PacketConn, error) {
+func listen(ip netip.Addr, port int, opts Options) (*PacketConn, error) {
 	if !ip.IsValid() || ip.Is4In6() {
 		return nil, errors.New("faketcp: Listen requires an IPv4 or IPv6 address")
 	}
@@ -196,14 +274,21 @@ func listen(ip netip.Addr, port int) (*PacketConn, error) {
 		return nil, err
 	}
 	local := &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: port}
-	c := newPacketConn(roleServer, tr, local, netip.AddrPort{}, 0)
+	c := newPacketConn(roleServer, tr, local, netip.AddrPort{}, 0, opts)
 	go c.sweepLoop()
 	return c, nil
 }
 
-// Dial performs the fake TCP handshake with server and returns a ready PacketConn.
-// server may be an IPv4 or an IPv6 UDP address (its port is the fake TCP port).
+// Dial performs the fake TCP handshake with server and returns a ready
+// PacketConn. It is equivalent to DialWithOptions(server, Options{}): the SYN
+// carries a random sequence number and no payload verification is installed.
 func Dial(server *net.UDPAddr) (*PacketConn, error) {
+	return DialWithOptions(server, Options{})
+}
+
+// DialWithOptions is Dial with pre-authenticated SYN generation (Options.SynAuth),
+// payload verification and replay protection.
+func DialWithOptions(server *net.UDPAddr, opts Options) (*PacketConn, error) {
 	if server == nil || server.IP == nil {
 		return nil, errors.New("faketcp: nil server address")
 	}
@@ -242,7 +327,10 @@ func Dial(server *net.UDPAddr) (*PacketConn, error) {
 	}
 
 	isn := randomUint32()
-	c := newPacketConn(roleClient, tr, local, remote, isn)
+	if opts.SynAuth != nil {
+		isn = opts.SynAuth.MakeISN(time.Now())
+	}
+	c := newPacketConn(roleClient, tr, local, remote, isn, opts)
 
 	var peerISN uint32
 	ok := false
@@ -346,6 +434,23 @@ func (c *PacketConn) handleSegment(b []byte, src netip.Addr) {
 		c.mu.Unlock()
 		return // no handshake state for this flow
 	}
+	if !p.established {
+		// A half-open peer only becomes established after an authenticated
+		// payload (VerifyPayload, e.g. AEAD open). Invalid payloads are
+		// dropped without touching lastSeen; the peer stays half-open and
+		// subject to the short half-open timeout / eviction.
+		if len(payload) == 0 {
+			c.mu.Unlock()
+			return // pure ACK carries nothing to authenticate
+		}
+		if c.verifyPayload != nil && !c.verifyPayload(payload) {
+			c.stats.rxBadAuth.Add(1)
+			c.mu.Unlock()
+			return
+		}
+		p.established = true
+		c.removeHalfOpenLocked(p)
+	}
 	p.lastSeen = now
 	if len(payload) > 0 {
 		if end := h.seq + uint32(len(payload)); seqAfter(end, p.rcvNxt) {
@@ -357,9 +462,13 @@ func (c *PacketConn) handleSegment(b []byte, src netip.Addr) {
 	if len(payload) == 0 {
 		return // pure ACK
 	}
-	c.stats.rxBytes.Add(uint64(len(payload)))
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
+	if c.replay != nil && c.replay.observed(cp) {
+		c.stats.rxReplay.Add(1) // bounded-window duplicate mitigation, see replay.go
+		return
+	}
+	c.stats.rxBytes.Add(uint64(len(payload)))
 	select {
 	case c.in <- datagram{from: from, payload: cp}:
 	default:
@@ -370,36 +479,80 @@ func (c *PacketConn) handleSegment(b []byte, src netip.Addr) {
 // handleSyn answers a client SYN with SYN|ACK and creates (or resets) the peer state.
 // Called from readLoop with no locks held.
 func (c *PacketConn) handleSyn(h segmentHeader, from netip.AddrPort) {
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return
 	}
+	if c.synAuth != nil && !c.synAuth.VerifyISN(h.seq, now) {
+		// Stateless pre-auth failure: no state is allocated, nothing is sent.
+		c.stats.synAuthFail.Add(1)
+		return
+	}
 	p := c.peers[from]
 	switch {
 	case p == nil:
-		if len(c.peers) >= MaxPeers {
+		if len(c.peers) >= c.maxPeers && !c.evictHalfOpenLocked() {
 			c.stats.synRejected.Add(1)
 			return
 		}
-		p = &peer{raddr: from, iss: randomUint32(), rcvNxt: h.seq + 1, lastSeen: time.Now()}
-		p.sndNxt = p.iss
+		p = c.newPeerLocked(from, h.seq, now)
 		c.peers[from] = p
 		c.stats.synOK.Add(1)
-	case p.rcvNxt == h.seq+1:
-		// Retransmitted SYN for the handshake we already answered: resend SYN|ACK
-		// with the same ISN (p.sndNxt is recomputed from p.iss for SYN segments).
+	case !p.established && p.rcvNxt == h.seq+1:
+		// Retransmitted SYN for the handshake we already answered: resend
+		// SYN|ACK with the same ISN. createdAt is NOT refreshed, so a
+		// retransmitted SYN cannot keep a half-open peer alive.
 	default:
-		// Same 4-tuple, new client ISN (client restarted): reset the sequence state.
-		p.iss = randomUint32()
+		// Same 4-tuple, new (already authenticated) SYN. Either the peer was
+		// half-open with a different ISN, or it was established: the client
+		// restarted and reused the same source port, or a captured SYN was
+		// replayed inside the syn-auth time window.
+		//
+		// Reset the sequence state to half-open and answer immediately so a
+		// restarted client is not blocked. FakeTCP delivers payloads without
+		// requiring sequence agreement, so an existing KCP session is not
+		// broken by this reset.
+		c.removeHalfOpenLocked(p)
+		*p = peer{raddr: from, iss: randomUint32(), rcvNxt: h.seq + 1, lastSeen: now, createdAt: now}
 		p.sndNxt = p.iss
-		p.rcvNxt = h.seq + 1
-		p.lastSeen = time.Now()
+		p.halfElem = c.halfOpen.PushBack(p)
 		c.stats.synOK.Add(1)
 	}
-	if err := c.sendPeerLocked(p, flagSYN|flagACK, nil); err != nil {
-		c.stats.txErrors.Add(1)
+	// sendPeerLocked records txErrors itself.
+	_ = c.sendPeerLocked(p, flagSYN|flagACK, nil)
+}
+
+// newPeerLocked creates a half-open peer and appends it to the FIFO. c.mu must be held.
+func (c *PacketConn) newPeerLocked(from netip.AddrPort, clientSeq uint32, now time.Time) *peer {
+	p := &peer{raddr: from, iss: randomUint32(), rcvNxt: clientSeq + 1, lastSeen: now, createdAt: now}
+	p.sndNxt = p.iss
+	p.halfElem = c.halfOpen.PushBack(p)
+	return p
+}
+
+// removeHalfOpenLocked detaches p from the half-open FIFO if it is on it.
+func (c *PacketConn) removeHalfOpenLocked(p *peer) {
+	if p.halfElem != nil {
+		c.halfOpen.Remove(p.halfElem)
+		p.halfElem = nil
 	}
+}
+
+// evictHalfOpenLocked drops the oldest half-open peer to make room for a new
+// SYN. Established peers are never evicted. c.mu must be held.
+func (c *PacketConn) evictHalfOpenLocked() bool {
+	front := c.halfOpen.Front()
+	if front == nil {
+		return false
+	}
+	p := front.Value.(*peer)
+	c.halfOpen.Remove(front)
+	p.halfElem = nil
+	delete(c.peers, p.raddr)
+	c.stats.synEvicted.Add(1)
+	return true
 }
 
 // sendPeerLocked builds and sends one segment for p. c.mu must be held.
@@ -425,20 +578,38 @@ func (c *PacketConn) sendPeerLocked(p *peer, flags byte, payload []byte) error {
 }
 
 func (c *PacketConn) sweepLoop() {
-	t := time.NewTicker(PeerIdleTimeout / 4)
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-c.done:
 			return
 		case now := <-t.C:
-			c.mu.Lock()
-			for k, p := range c.peers {
-				if now.Sub(p.lastSeen) > PeerIdleTimeout {
-					delete(c.peers, k)
-				}
-			}
-			c.mu.Unlock()
+			c.sweepOnce(now)
+		}
+	}
+}
+
+// sweepOnce drops half-open peers older than halfOpenTimeout (the FIFO is
+// ordered by createdAt, so expired entries sit at the front) and established
+// peers that have been silent for longer than peerIdleTimeout.
+func (c *PacketConn) sweepOnce(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for front := c.halfOpen.Front(); front != nil; {
+		next := front.Next()
+		p := front.Value.(*peer)
+		if now.Sub(p.createdAt) <= c.halfOpenTimeout {
+			break
+		}
+		c.halfOpen.Remove(front)
+		p.halfElem = nil
+		delete(c.peers, p.raddr)
+		front = next
+	}
+	for k, p := range c.peers {
+		if p.established && now.Sub(p.lastSeen) > c.peerIdleTimeout {
+			delete(c.peers, k)
 		}
 	}
 }
@@ -626,6 +797,10 @@ func (c *PacketConn) Stats() StatsSnapshot {
 		TxErrors:    c.stats.txErrors.Load(),
 		SynOK:       c.stats.synOK.Load(),
 		SynRejected: c.stats.synRejected.Load(),
+		SynAuthFail: c.stats.synAuthFail.Load(),
+		SynEvicted:  c.stats.synEvicted.Load(),
+		RxBadAuth:   c.stats.rxBadAuth.Load(),
+		RxReplay:    c.stats.rxReplay.Load(),
 	}
 }
 
