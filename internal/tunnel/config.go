@@ -22,7 +22,64 @@ const (
 	DefaultServerPort = 4000
 	// DefaultMaxSessions bounds concurrent KCP sessions on the server.
 	DefaultMaxSessions = 64
+
+	// DefaultFECData / DefaultFECParity enable Reed-Solomon FEC in kcp-go:
+	// every DefaultFECData data packets are followed by DefaultFECParity
+	// parity packets, so up to DefaultFECParity losses per block are
+	// recovered without a retransmission round trip. Both ends MUST use the
+	// same values (kcp-go carries no FEC negotiation).
+	DefaultFECData   = 10
+	DefaultFECParity = 3
+
+	// DefaultKCPWindow is the KCP send/receive window in segments
+	// (1024 was the stage-2 default; 4096 tolerates a larger BDP).
+	DefaultKCPWindow = 4096
 )
+
+// normalizeFEC validates the FEC shard settings. Zero/zero means "not set in
+// the config file, use the defaults". A parity of 0 with data >= 1 disables
+// FEC explicitly. Otherwise both must be positive and their sum must not
+// exceed 256 (reedsolomon's limit).
+func normalizeFEC(data, parity int) (int, int, error) {
+	if data == 0 && parity == 0 {
+		return DefaultFECData, DefaultFECParity, nil
+	}
+	if data < 0 || parity < 0 {
+		return 0, 0, fmt.Errorf("config: fec_data %d / fec_parity %d must not be negative", data, parity)
+	}
+	if parity == 0 {
+		return 1, 0, nil // kcp-go: parityShards <= 0 turns FEC off
+	}
+	if data <= 0 {
+		return 0, 0, fmt.Errorf("config: fec_data %d is invalid with fec_parity %d", data, parity)
+	}
+	if data+parity > 256 {
+		return 0, 0, fmt.Errorf("config: fec_data+fec_parity = %d exceeds 256", data+parity)
+	}
+	return data, parity, nil
+}
+
+// normalizeKCPWindow fills the default and validates the KCP window.
+func normalizeKCPWindow(w int) (int, error) {
+	if w == 0 {
+		return DefaultKCPWindow, nil
+	}
+	if w < 16 || w > 65535 {
+		return 0, fmt.Errorf("config: kcp_window %d out of range 16..65535", w)
+	}
+	return w, nil
+}
+
+// normalizeTxRate validates tx_rate_kbps (kilobits per second, 0 = unlimited).
+func normalizeTxRate(kbps int) (int, error) {
+	if kbps < 0 {
+		return 0, fmt.Errorf("config: tx_rate_kbps %d must not be negative", kbps)
+	}
+	return kbps, nil
+}
+
+// txBytesPerSec converts tx_rate_kbps (kilobits/s) to bytes/s (1 kbit = 1000 bit).
+func txBytesPerSec(kbps int) int64 { return int64(kbps) * 1000 / 8 }
 
 // ClientConfig is the client's config.json and the payload of the install
 // bundle printed by the server installer.
@@ -33,6 +90,10 @@ type ClientConfig struct {
 	ClientKey   string `json:"client_key"`   // PEM (PKCS#8 private key)
 	SocksListen string `json:"socks_listen"` // default 127.0.0.1:1080
 	MTU         int    `json:"mtu"`          // KCP MTU, default 1200
+	FECData     int    `json:"fec_data"`     // KCP FEC data shards, default 10 (parity 0 disables FEC)
+	FECParity   int    `json:"fec_parity"`   // KCP FEC parity shards, default 3
+	KCPWindow   int    `json:"kcp_window"`   // KCP send/receive window in segments, default 4096
+	TxRateKBps  int    `json:"tx_rate_kbps"` // client->server FakeTCP pacing in kbit/s, 0 = unlimited
 }
 
 // Normalize validates the config and fills defaults.
@@ -54,6 +115,16 @@ func (c *ClientConfig) Normalize() error {
 	}
 	if c.MTU < 576 || c.MTU > faketcpMaxPayloadLimit {
 		return fmt.Errorf("config: mtu %d out of range 576..%d", c.MTU, faketcpMaxPayloadLimit)
+	}
+	var err error
+	if c.FECData, c.FECParity, err = normalizeFEC(c.FECData, c.FECParity); err != nil {
+		return err
+	}
+	if c.KCPWindow, err = normalizeKCPWindow(c.KCPWindow); err != nil {
+		return err
+	}
+	if c.TxRateKBps, err = normalizeTxRate(c.TxRateKBps); err != nil {
+		return err
 	}
 	return nil
 }
@@ -92,13 +163,17 @@ func DecodeBundle(s string) (ClientConfig, error) {
 
 // ServerConfig is the server's /etc/xu-one/config.json.
 type ServerConfig struct {
-	Listen      string `json:"listen"`       // local IP to bind the raw socket to; empty = auto-detect a global unicast address
-	Port        int    `json:"port"`         // fake-TCP port, default 4000
-	CertFile    string `json:"cert_file"`    // PEM server certificate
-	KeyFile     string `json:"key_file"`     // PEM PKCS#8 server private key
-	ClientPin   string `json:"client_pin"`   // base64(SHA-256(DER(client certificate)))
-	MTU         int    `json:"mtu"`          // KCP MTU, default 1200
-	MaxSessions int    `json:"max_sessions"` // concurrent KCP sessions, default 64
+	Listen      string `json:"listen"`        // local IP to bind the raw socket to; empty = auto-detect a global unicast address
+	Port        int    `json:"port"`          // fake-TCP port, default 4000
+	CertFile    string `json:"cert_file"`     // PEM server certificate
+	KeyFile     string `json:"key_file"`      // PEM PKCS#8 server private key
+	ClientPin   string `json:"client_pin"`    // base64(SHA-256(DER(client certificate)))
+	MTU         int    `json:"mtu"`           // KCP MTU, default 1200
+	MaxSessions int    `json:"max_sessions"`  // concurrent KCP sessions, default 64
+	FECData     int    `json:"fec_data"`      // KCP FEC data shards, default 10 (must match the client; parity 0 disables FEC)
+	FECParity   int    `json:"fec_parity"`    // KCP FEC parity shards, default 3 (must match the client)
+	KCPWindow   int    `json:"kcp_window"`    // KCP send/receive window in segments, default 4096
+	TxRateKBps  int    `json:"tx_rate_kbps"`  // server->client FakeTCP pacing in kbit/s, 0 = unlimited
 }
 
 // Normalize validates the config and fills defaults.
@@ -127,6 +202,16 @@ func (c *ServerConfig) Normalize() error {
 	}
 	if c.MaxSessions < 0 {
 		return errors.New("config: max_sessions must be positive")
+	}
+	var err error
+	if c.FECData, c.FECParity, err = normalizeFEC(c.FECData, c.FECParity); err != nil {
+		return err
+	}
+	if c.KCPWindow, err = normalizeKCPWindow(c.KCPWindow); err != nil {
+		return err
+	}
+	if c.TxRateKBps, err = normalizeTxRate(c.TxRateKBps); err != nil {
+		return err
 	}
 	return nil
 }

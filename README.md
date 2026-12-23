@@ -28,13 +28,16 @@ Xu-One/
 │   │   ├── transport_linux.go        # Linux raw ip4:tcp / ip6:tcp 套接字（服务端）
 │   │   ├── transport_windows.go      # Windows WinDivert 2.2 收发（客户端）
 │   │   ├── segment_test.go           # 纯单测
+│   │   ├── pacer_test.go             # 匀速发包（pacing）单测
 │   │   └── loopback_linux_test.go    # 回环集成测试（需要 CAP_NET_RAW）
 │   └── tunnel/
-│       ├── config.go                 # 配置结构、bundle 编解码
+│       ├── config.go                 # 配置结构（含 FEC/窗口/限速）、bundle 编解码
+│       ├── stats.go                  # KCP 全局计数器快照（重传/丢包/FEC 恢复）
 │       ├── certs.go                  # 证书生成、pin、双向 TLS 配置
 │       ├── proto.go                  # 目标地址请求编码、双向转发
 │       ├── server.go                 # 服务端：KCP → TLS → smux → 拨号目标（SSRF 防护）
 │       ├── client.go                 # 客户端：SOCKS5 → smux → TLS → KCP → FakeTCP
+│       ├── config_test.go            # 配置归一化 / FEC 校验 / 限速换算单测
 │       ├── tunnel_test.go            # 纯单测（bundle / 请求编码 / mTLS 双向 pin）
 │       └── loopback_linux_test.go    # 端到端回环测试（IPv4 + IPv6，需要 CAP_NET_RAW）
 ├── scripts/
@@ -54,9 +57,10 @@ Xu-One/
 | 层 | 内容 |
 |---|---|
 | 传输 | FakeTCP：真实 TCP 报文（SYN/SYN-ACK/ACK/PSH/ACK/FIN、选项 MSS=1440/SACK/时间戳/窗口缩放），由原始套接字（Linux）或 WinDivert（Windows）直接收发；内核 TCP 栈不参与 |
-| 可靠性 | KCP（`kcp-go v5.6.70`，stream 模式，MTU 1200，NoDelay(1,20,2,1)，窗口 1024/1024，无 FEC、无 block crypt） |
+| 可靠性 | KCP（`kcp-go v5.6.70`，stream 模式，MTU 1200，NoDelay(1,20,2,1)，窗口 4096/4096，**FEC 10 数据 + 3 校验**，无 block crypt） |
 | 认证 + 加密 | TLS 1.3（`MinVersion=TLS1.3`），双方各持一张自签 ECDSA P-256 证书（10 年）；服务端 `RequireAnyClientCert` + 校验客户端证书 SHA-256 pin；客户端 `InsecureSkipVerify` + `VerifyPeerCertificate` 校验服务端证书 SHA-256 pin（pin 即信任锚，来自 `xuone-keygen`） |
-| 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，MaxStreamBuffer 512KB |
+| 多路复用 | `smux v1.5.63`，协议版本 2（支持半关闭 `CloseWrite`），KeepAlive 10s / 超时 30s，MaxFrameSize 32768，MaxReceiveBuffer 16MB，MaxStreamBuffer 2MB |
+| 抗突发 | FakeTCP `inboxSize` 8192 个报文；可选 `tx_rate_kbps` 在两端的 FakeTCP 发送路径做匀速限速（pacing，默认 0=不限）；每 5 秒打印一次 KCP 重传/丢包/FEC 恢复与 `rx_dropped` |
 | 本地代理 | SOCKS5 无用户名密码（仅监听 `127.0.0.1:1080`），仅 CONNECT（TCP），不支持 UDP ASSOCIATE |
 | 服务端出口 | 服务端直接 `net.Dial` 目标，拒绝回环/私网/链路本地/组播/CGNAT/保留地址（SSRF 防护） |
 
@@ -255,6 +259,36 @@ stats ...
 
 ---
 
+## 8.1 性能调优配置（两端 config.json）
+
+服务端 `/etc/xu-one/config.json` 与客户端 `config.json`（或 keygen 打出的 bundle）新增以下字段，旧配置缺少这些字段时自动取默认值：
+
+| 字段（json） | 默认 | 含义 |
+|---|---|---|
+| `fec_data` | `10` | KCP FEC 数据分片数；与 `fec_parity` 同时为 0 视为未设置 → 用默认值 |
+| `fec_parity` | `3` | KCP FEC 校验分片数；设 0（且 `fec_data > 0`）显式关闭 FEC；`fec_data + fec_parity` 不能超过 256 |
+| `kcp_window` | `4096` | KCP 发送/接收窗口（报文数），范围 16..65535 |
+| `tx_rate_kbps` | `0` | 该端 FakeTCP 发送路径的匀速限速（kbit/s，0=不限）。看视频卡顿时优先在**服务端**设置（下行是瓶颈）；客户端设置则限制上行了 |
+
+> ⚠ **两端 `fec_data` / `fec_parity` 必须一致**（kcp-go 不做 FEC 协商，不一致会解不开包）。`kcp_window` 两端可以不同，但建议一致。`tx_rate_kbps` 是各端独立的本端发送限速。
+
+`xuone-keygen` 对应参数：`-fec-data 10 -fec-parity 3 -kcp-window 4096 -tx-rate-kbps 0`（写入服务端 config.json 与客户端 bundle；客户端 bundle 的 `tx_rate_kbps` 固定 0，客户端如需限速手工改 client config.json）。
+
+限速实现：`faketcp.PacketConn.SetSendRate(bytesPerSec)`，在 `WriteTo` 取锁前按 `len(payload)+40` 字节（近似 IP+TCP 头开销）计算时间槽并 sleep，把突发平滑成匀速；SYN/SYN-ACK 握手不受限。换算：`bytes/s = tx_rate_kbps * 1000 / 8`。
+
+每 5 秒统计日志：
+
+```
+# 服务端 journalctl -u xu-one
+stats peers=1 rx_seg=... tx_seg=... rx_bytes=... tx_bytes=... rx_dropped=0 rst=0 tx_err=0 sessions=1/64 | kcp retrans=... lost=... fec_recovered=... fec_errs=... in_seg=... out_seg=...
+# 客户端
+kcp stats retrans=... lost=... fec_recovered=... fec_errs=... rx_dropped=... in_seg=... out_seg=... srtt_ms=... rto_ms=... connected=true
+```
+
+说明：`kcp-go` 的计数器在进程内是**全局**的（`kcp.DefaultSnmp`，所有会话共享，无 per-session 接口）；`retrans`=KCP 重传报文数，`lost`=被判定丢失的报文数，`fec_recovered`=靠 FEC 恢复无需重传的报文数，`rx_dropped`=FakeTCP 收包队列满而本地丢弃的报文数（`inboxSize=8192`）。注意这些是自进程启动以来的累计值，观察 5 秒日志的**增量**。
+
+---
+
 ## 9. 常见错误排查
 
 | 现象 | 可能原因 | 验证方法 | 处理 |
@@ -308,4 +342,4 @@ stats ...
 
 - 阶段 1：FakeTCP 传输层（Linux raw socket 服务端 + Windows WinDivert 客户端 + 回环测试）。
 - 阶段 2+3：KCP + smux + TLS 1.3 双向 pin + SOCKS5 本机代理 + 服务端 SSRF 防护（本仓库当前状态）。
-- 阶段 4（后续）：性能调优（窗口/MTU/多路复用）、IPv4 出口、日志与可观测性。
+- 阶段 4（已做一部分）：性能调优——KCP FEC（默认 10/3，两端可配）、KCP 窗口 4096、smux 缓冲 16MB/2MB、FakeTCP inbox 8192、5 秒 KCP/FakeTCP 统计、FakeTCP 发送匀速限速（`tx_rate_kbps`）。

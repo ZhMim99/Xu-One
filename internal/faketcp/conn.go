@@ -27,8 +27,11 @@ const (
 
 	handshakeRetries  = 5
 	handshakeInterval = time.Second
-	inboxSize         = 1024
+	inboxSize         = 8192 // buffered inbound datagrams per PacketConn (was 1024)
 	defaultWindow     = 65535
+	// pacedOverhead is the approximate IP+TCP header size charged on top of
+	// the payload when a send rate is configured (IPv4 20+20; IPv6 adds 20).
+	pacedOverhead = 40
 )
 
 // MaxPeers bounds how many remote endpoints a listener tracks at once.
@@ -101,6 +104,35 @@ type StatsSnapshot struct {
 	SynRejected uint64
 }
 
+// sendPacer spreads outgoing segments evenly in time (bytes per second).
+// A zero rate disables pacing. It is safe for concurrent use.
+type sendPacer struct {
+	mu   sync.Mutex
+	rate float64   // bytes per second; <= 0 means unlimited
+	next time.Time // earliest time the next byte may be sent
+}
+
+// wait blocks until sending n bytes fits the configured rate. The first
+// segment after idle passes immediately; following segments are spaced by
+// n/rate so bursts are smoothed out (no burst allowance beyond one segment).
+func (p *sendPacer) wait(n int) {
+	p.mu.Lock()
+	if p.rate <= 0 {
+		p.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if p.next.Before(now) {
+		p.next = now
+	}
+	d := p.next.Sub(now)
+	p.next = p.next.Add(time.Duration(float64(n) / p.rate * float64(time.Second)))
+	p.mu.Unlock()
+	if d > 0 {
+		time.Sleep(d)
+	}
+}
+
 // PacketConn is a fake TCP endpoint that implements net.PacketConn.
 type PacketConn struct {
 	tr     transport
@@ -113,6 +145,7 @@ type PacketConn struct {
 	mu     sync.Mutex // guards peers, closed; also serialises sends so seq order == wire order
 	peers  map[netip.AddrPort]*peer
 	closed bool
+	pacer  sendPacer
 
 	in   chan datagram
 	done chan struct{}
@@ -410,8 +443,24 @@ func (c *PacketConn) sweepLoop() {
 	}
 }
 
+// SetSendRate limits outgoing FakeTCP data segments to bytesPerSec payload
+// bytes per second, spread evenly over time (pacing) instead of bursts.
+// Each segment is charged len(payload)+40 bytes (approximate wire size).
+// 0 disables the limit. Handshake segments (SYN, SYN|ACK) are never paced.
+func (c *PacketConn) SetSendRate(bytesPerSec int64) {
+	c.pacer.mu.Lock()
+	if bytesPerSec <= 0 {
+		c.pacer.rate = 0
+	} else {
+		c.pacer.rate = float64(bytesPerSec)
+	}
+	c.pacer.next = time.Time{}
+	c.pacer.mu.Unlock()
+}
+
 // WriteTo sends p as exactly one fake TCP segment (PSH|ACK) to addr.
-// It never blocks on the network and never retransmits.
+// It never retransmits. If a send rate is configured it blocks until the
+// segment fits the pacing schedule.
 func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -423,6 +472,10 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Pace before taking c.mu so waiting does not block incoming segment
+	// processing. kcp-go has one writer goroutine per session, so per-peer
+	// sequence order is still the wire order.
+	c.pacer.wait(len(p) + pacedOverhead)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {

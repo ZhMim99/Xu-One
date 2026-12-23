@@ -27,6 +27,11 @@ type Client struct {
 
 	mu   sync.RWMutex
 	sess *smux.Session
+
+	// Current tunnel layers, used by statsLoop (5s counters).
+	statMu sync.Mutex
+	pc     *faketcp.PacketConn
+	ks     *kcp.UDPSession
 }
 
 // NewClient validates the config and builds the pinned TLS client config.
@@ -52,12 +57,14 @@ func (c *Client) Run(ctx context.Context) error {
 		return fmt.Errorf("listen SOCKS5 on %s: %w", c.cfg.SocksListen, err)
 	}
 	defer ln.Close()
-	c.logger.Printf("SOCKS5 proxy listening on %s -> tunnel to %s", ln.Addr(), c.cfg.Server)
+	c.logger.Printf("SOCKS5 proxy listening on %s -> tunnel to %s (fec=%d/%d window=%d mtu=%d tx_rate=%dkbps)",
+		ln.Addr(), c.cfg.Server, c.cfg.FECData, c.cfg.FECParity, c.cfg.KCPWindow, c.cfg.MTU, c.cfg.TxRateKBps)
 
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
+	go c.statsLoop(ctx)
 	go c.maintain(ctx)
 
 	for {
@@ -90,6 +97,45 @@ func (c *Client) setSession(s *smux.Session) {
 	c.mu.Lock()
 	c.sess = s
 	c.mu.Unlock()
+}
+
+func (c *Client) setCurrent(pc *faketcp.PacketConn, ks *kcp.UDPSession) {
+	c.statMu.Lock()
+	c.pc = pc
+	c.ks = ks
+	c.statMu.Unlock()
+}
+
+// statsLoop prints KCP retransmission / loss / FEC-recovery counters and the
+// FakeTCP receive-drop counter every statsInterval (5s). KCP counters are
+// process-wide (kcp-go keeps them in kcp.DefaultSnmp); rx_dropped counts
+// datagrams dropped locally because the FakeTCP inbox was full.
+func (c *Client) statsLoop(ctx context.Context) {
+	t := time.NewTicker(statsInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c.statMu.Lock()
+			pc, ks := c.pc, c.ks
+			c.statMu.Unlock()
+			ksn := readKCPSnmp()
+			var rxDropped uint64
+			var srtt int32
+			var rto uint32
+			if pc != nil {
+				rxDropped = pc.Stats().RxDropped
+			}
+			if ks != nil {
+				srtt = ks.GetSRTT()
+				rto = ks.GetRTO()
+			}
+			c.logger.Printf("kcp stats retrans=%d lost=%d fec_recovered=%d fec_errs=%d rx_dropped=%d in_seg=%d out_seg=%d srtt_ms=%d rto_ms=%d connected=%t",
+				ksn.RetransSegs, ksn.LostSegs, ksn.FECRecovered, ksn.FECErrs, rxDropped, ksn.InSegs, ksn.OutSegs, srtt, rto, ks != nil)
+		}
+	}
 }
 
 func (c *Client) getSession() *smux.Session {
@@ -149,12 +195,16 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	ks, err := kcp.NewConn2(raddr, nil, 0, 0, pc)
+	// Pace all KCP output before the first KCP packet is sent.
+	if c.cfg.TxRateKBps > 0 {
+		pc.SetSendRate(txBytesPerSec(c.cfg.TxRateKBps))
+	}
+	ks, err := kcp.NewConn2(raddr, nil, c.cfg.FECData, c.cfg.FECParity, pc)
 	if err != nil {
 		_ = pc.Close()
 		return nil, nil, fmt.Errorf("kcp session: %w", err)
 	}
-	configureKCP(ks, c.cfg.MTU)
+	configureKCP(ks, c.cfg.MTU, c.cfg.KCPWindow)
 
 	tlsConn := tls.Client(ks, c.tlsConf)
 	_ = tlsConn.SetDeadline(time.Now().Add(20 * time.Second))
@@ -172,7 +222,9 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 		_ = pc.Close()
 		return nil, nil, fmt.Errorf("smux client: %w", err)
 	}
+	c.setCurrent(pc, ks)
 	cleanup := func() {
+		c.setCurrent(nil, nil)
 		_ = sm.Close()
 		_ = tlsConn.Close()
 		_ = ks.Close()

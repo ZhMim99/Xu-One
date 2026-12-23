@@ -19,11 +19,14 @@ import (
 )
 
 // configureKCP applies the Xu-One KCP parameters. Both client and server must
-// run in stream mode with matching MTU/window settings.
-func configureKCP(sess *kcp.UDPSession, mtu int) {
+// run in stream mode with matching MTU, window and FEC settings.
+func configureKCP(sess *kcp.UDPSession, mtu, window int) {
+	if window <= 0 {
+		window = DefaultKCPWindow
+	}
 	sess.SetStreamMode(true)
 	sess.SetNoDelay(1, 20, 2, 1) // nodelay=1, 20ms interval, fast resend x2, no congestion control
-	sess.SetWindowSize(1024, 1024)
+	sess.SetWindowSize(window, window)
 	sess.SetACKNoDelay(false)
 	if !sess.SetMtu(mtu) {
 		sess.SetMtu(DefaultMTU)
@@ -33,14 +36,17 @@ func configureKCP(sess *kcp.UDPSession, mtu int) {
 // newSmuxConfig returns the smux settings used on both ends. Protocol version
 // 2 has per-stream receive windows, which keeps one large download from
 // starving interactive streams. Keep-alives detect a dead tunnel within ~30s.
+// The buffers are sized for high-BDP / lossy links: 16 MiB per session and
+// 2 MiB per stream allow in-flight data to keep flowing while KCP recovers
+// lost segments.
 func newSmuxConfig() *smux.Config {
 	c := smux.DefaultConfig()
 	c.Version = 2
 	c.KeepAliveInterval = 10 * time.Second
 	c.KeepAliveTimeout = 30 * time.Second
 	c.MaxFrameSize = 32768
-	c.MaxReceiveBuffer = 4 << 20
-	c.MaxStreamBuffer = 512 << 10
+	c.MaxReceiveBuffer = 16 << 20
+	c.MaxStreamBuffer = 2 << 20
 	return c
 }
 
@@ -95,14 +101,18 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 	defer pc.Close()
+	if s.cfg.TxRateKBps > 0 {
+		pc.SetSendRate(txBytesPerSec(s.cfg.TxRateKBps))
+	}
 
-	ln, err := kcp.ServeConn(nil, 0, 0, pc)
+	ln, err := kcp.ServeConn(nil, s.cfg.FECData, s.cfg.FECParity, pc)
 	if err != nil {
 		return fmt.Errorf("kcp serve: %w", err)
 	}
 	defer ln.Close()
 
-	s.logger.Printf("listening on %s (FakeTCP, KCP stream mode, TLS 1.3 mutual pinning, smux v2)", pc.LocalAddr())
+	s.logger.Printf("listening on %s (FakeTCP, KCP stream mode fec=%d/%d window=%d mtu=%d, TLS 1.3 mutual pinning, smux v2, tx_rate=%dkbps)",
+		pc.LocalAddr(), s.cfg.FECData, s.cfg.FECParity, s.cfg.KCPWindow, s.cfg.MTU, s.cfg.TxRateKBps)
 	stop := make(chan struct{})
 	go func() {
 		select {
@@ -139,7 +149,7 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) statsLoop(ctx context.Context, pc *faketcp.PacketConn) {
-	t := time.NewTicker(30 * time.Second)
+	t := time.NewTicker(statsInterval)
 	defer t.Stop()
 	for {
 		select {
@@ -147,14 +157,16 @@ func (s *Server) statsLoop(ctx context.Context, pc *faketcp.PacketConn) {
 			return
 		case <-t.C:
 			st := pc.Stats()
-			s.logger.Printf("stats peers=%d rx_seg=%d tx_seg=%d rx_bytes=%d tx_bytes=%d drop=%d rst=%d tx_err=%d sessions=%d/%d",
-				st.Peers, st.RxSegments, st.TxSegments, st.RxBytes, st.TxBytes, st.RxDropped, st.RxRST, st.TxErrors, len(s.sem), s.cfg.MaxSessions)
+			ks := readKCPSnmp()
+			s.logger.Printf("stats peers=%d rx_seg=%d tx_seg=%d rx_bytes=%d tx_bytes=%d rx_dropped=%d rst=%d tx_err=%d sessions=%d/%d | kcp retrans=%d lost=%d fec_recovered=%d fec_errs=%d in_seg=%d out_seg=%d",
+				st.Peers, st.RxSegments, st.TxSegments, st.RxBytes, st.TxBytes, st.RxDropped, st.RxRST, st.TxErrors, len(s.sem), s.cfg.MaxSessions,
+				ks.RetransSegs, ks.LostSegs, ks.FECRecovered, ks.FECErrs, ks.InSegs, ks.OutSegs)
 		}
 	}
 }
 
 func (s *Server) handleSession(kc *kcp.UDPSession) {
-	configureKCP(kc, s.cfg.MTU)
+	configureKCP(kc, s.cfg.MTU, s.cfg.KCPWindow)
 	defer kc.Close()
 	remote := kc.RemoteAddr().String()
 

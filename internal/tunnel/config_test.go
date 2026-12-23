@@ -1,0 +1,85 @@
+package tunnel
+
+import "testing"
+
+func TestFECNormalizeDefaults(t *testing.T) {
+	c := ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k"}
+	if err := c.Normalize(); err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if c.FECData != DefaultFECData || c.FECParity != DefaultFECParity {
+		t.Fatalf("fec = %d/%d, want %d/%d", c.FECData, c.FECParity, DefaultFECData, DefaultFECParity)
+	}
+	if c.KCPWindow != DefaultKCPWindow {
+		t.Fatalf("window = %d, want %d", c.KCPWindow, DefaultKCPWindow)
+	}
+	if c.TxRateKBps != 0 {
+		t.Fatalf("tx_rate = %d, want 0", c.TxRateKBps)
+	}
+}
+
+func TestFECDisableExplicit(t *testing.T) {
+	s := ServerConfig{Listen: "127.0.0.1", CertFile: "c", KeyFile: "k", ClientPin: "p", FECData: 10, FECParity: 0}
+	if err := s.Normalize(); err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if s.FECParity != 0 {
+		t.Fatalf("parity = %d, want 0 (FEC disabled)", s.FECParity)
+	}
+}
+
+func TestFECValidateErrors(t *testing.T) {
+	cases := []struct {
+		data, parity int
+		ok           bool
+	}{
+		{0, 0, true},    // defaults
+		{10, 0, true},   // disabled
+		{0, 3, false},   // parity without data
+		{-1, 0, false},  // negative data
+		{200, 57, false}, // sum > 256
+		{200, 56, true},  // sum == 256
+		{10, -1, false},
+	}
+	for _, tc := range cases {
+		_, _, err := normalizeFEC(tc.data, tc.parity)
+		if (err == nil) != tc.ok {
+			t.Fatalf("normalizeFEC(%d,%d): err=%v, want ok=%v", tc.data, tc.parity, err, tc.ok)
+		}
+	}
+}
+
+func TestKCPWindowAndRateValidate(t *testing.T) {
+	c := ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", KCPWindow: 4}
+	if err := c.Normalize(); err == nil {
+		t.Fatal("expected error for kcp_window < 16")
+	}
+	c = ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", TxRateKBps: -1}
+	if err := c.Normalize(); err == nil {
+		t.Fatal("expected error for negative tx_rate_kbps")
+	}
+	c = ClientConfig{Server: "127.0.0.1:4000", CertPin: "x", ClientCert: "c", ClientKey: "k", FECData: 8, FECParity: 2, KCPWindow: 8192, TxRateKBps: 20000}
+	if err := c.Normalize(); err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	bundle, err := c.EncodeBundle()
+	if err != nil {
+		t.Fatalf("EncodeBundle: %v", err)
+	}
+	got, err := DecodeBundle(bundle)
+	if err != nil {
+		t.Fatalf("DecodeBundle: %v", err)
+	}
+	if got.FECData != 8 || got.FECParity != 2 || got.KCPWindow != 8192 || got.TxRateKBps != 20000 {
+		t.Fatalf("roundtrip lost new fields: %+v", got)
+	}
+}
+
+func TestTxBytesPerSec(t *testing.T) {
+	if got := txBytesPerSec(1000); got != 125000 {
+		t.Fatalf("txBytesPerSec(1000) = %d, want 125000", got)
+	}
+	if got := txBytesPerSec(0); got != 0 {
+		t.Fatalf("txBytesPerSec(0) = %d, want 0", got)
+	}
+}

@@ -27,6 +27,10 @@ func run() int {
 	socks := flag.String("socks", tunnel.DefaultSocksListen, "SOCKS5 listen address written into the client bundle")
 	mtu := flag.Int("mtu", tunnel.DefaultMTU, "KCP MTU written into server config and client bundle")
 	maxSessions := flag.Int("max-sessions", tunnel.DefaultMaxSessions, "max concurrent KCP sessions")
+	fecData := flag.Int("fec-data", tunnel.DefaultFECData, "KCP FEC data shards written to both ends (use -fec-parity 0 to disable FEC)")
+	fecParity := flag.Int("fec-parity", tunnel.DefaultFECParity, "KCP FEC parity shards written to both ends")
+	kcpWindow := flag.Int("kcp-window", tunnel.DefaultKCPWindow, "KCP send/receive window in segments written to both ends")
+	txRate := flag.Int("tx-rate-kbps", 0, "server->client FakeTCP pacing in kbit/s written to the server config (0 = unlimited)")
 	force := flag.Bool("force", false, "regenerate certificates even if they already exist")
 	flag.Parse()
 
@@ -119,6 +123,10 @@ func run() int {
 		ClientPin:   clientPin,
 		MTU:         *mtu,
 		MaxSessions: *maxSessions,
+		FECData:     *fecData,
+		FECParity:   *fecParity,
+		KCPWindow:   *kcpWindow,
+		TxRateKBps:  *txRate,
 	}
 	if err := sc.Normalize(); err != nil {
 		fmt.Fprintf(os.Stderr, "server config: %v\n", err)
@@ -141,6 +149,12 @@ func run() int {
 		ClientKey:   string(clientKeyPEM),
 		SocksListen: *socks,
 		MTU:         *mtu,
+		FECData:     *fecData,
+		FECParity:   *fecParity,
+		KCPWindow:   *kcpWindow,
+		// Client->server pacing is left unlimited by default; the server-side
+		// tx_rate_kbps (downlink) is the one that matters for browsing/video.
+		TxRateKBps: 0,
 	}
 	if err := cc.Normalize(); err != nil {
 		fmt.Fprintf(os.Stderr, "client config: %v\n", err)
@@ -158,6 +172,9 @@ func run() int {
 	}
 
 	fmt.Printf("server_listen=%s\n", cc.Server)
+	fmt.Printf("fec=%d/%d\n", sc.FECData, sc.FECParity)
+	fmt.Printf("kcp_window=%d\n", sc.KCPWindow)
+	fmt.Printf("tx_rate_kbps=%d\n", sc.TxRateKBps)
 	fmt.Printf("server_cert_pin=%s\n", serverPin)
 	fmt.Printf("client_cert_pin=%s\n", clientPin)
 	fmt.Printf("config=%s\n", filepath.Join(*dir, "config.json"))
