@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -214,17 +215,32 @@ const clientIdleTimeout = 35 * time.Second
 
 // livenessConn refreshes a read deadline before every Read once active is set
 // (i.e. after the TLS handshake, where the fixed handshake deadline applies).
+// If a Read hits that deadline, smux v1.5.63 only stops its recvLoop without
+// closing the Session, so onDead is invoked to close the session explicitly
+// and let maintain() reconnect.
 type livenessConn struct {
 	net.Conn
 	timeout time.Duration
 	active  atomic.Bool
+	onDead  atomic.Pointer[func()]
+
+	fired atomic.Bool
 }
 
 func (c *livenessConn) Read(p []byte) (int, error) {
 	if c.active.Load() {
 		_ = c.Conn.SetReadDeadline(time.Now().Add(c.timeout))
 	}
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	if err != nil && c.active.Load() {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() && c.fired.CompareAndSwap(false, true) {
+			if f := c.onDead.Load(); f != nil {
+				(*f)()
+			}
+		}
+	}
+	return n, err
 }
 
 // dialOnce performs FakeTCP handshake -> KCP session -> TLS 1.3 handshake ->
@@ -252,7 +268,8 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 	}
 	configureKCP(ks, c.cfg.MTU, c.cfg.KCPWindow)
 
-	tlsConn := tls.Client(&livenessConn{Conn: ks, timeout: clientIdleTimeout}, c.tlsConf)
+	lc := &livenessConn{Conn: ks, timeout: clientIdleTimeout}
+	tlsConn := tls.Client(lc, c.tlsConf)
 	_ = tlsConn.SetDeadline(time.Now().Add(authTimeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = ks.Close()
@@ -260,7 +277,6 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 		return nil, nil, fmt.Errorf("TLS handshake: %w", err)
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
-	lc := tlsConn.NetConn().(*livenessConn)
 	lc.active.Store(true)
 
 	sm, err := smux.Client(tlsConn, newSmuxConfig())
@@ -270,6 +286,8 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 		_ = pc.Close()
 		return nil, nil, fmt.Errorf("smux client: %w", err)
 	}
+	closeSm := func() { _ = sm.Close() }
+	lc.onDead.Store(&closeSm)
 	c.setCurrent(pc, ks)
 	cleanup := func() {
 		c.setCurrent(nil, nil)
