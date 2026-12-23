@@ -221,6 +221,8 @@ bash /tmp/install-server.sh --uninstall --purge    # 连同 /etc/xu-one（私钥
 
 **最简一键 bat（推荐）：** 下载 `onekey-windows.bat`（`https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/onekey-windows.bat`，右键另存为），把服务器输出的 BUNDLE 复制到剪贴板（或把 `bundle.txt` 放在 bat 同目录，或运行后粘贴），双击运行（自动请求管理员权限）。它会自动下载 `onekey-windows.ps1` + `install-client.ps1` 并完成主节点安装；若本机已有指向另一台服务器的主节点，会询问是否作为附加节点（1081/1082…）通过 `add-node.ps1` 安装，并更新 FlClash 配置。
 
+**一键升级到最新 Release：** 双击 `upgrade-windows.bat`（`https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/upgrade-windows.bat`，自动请求管理员权限）。不需要 BUNDLE，保留现有 `config.json`/PSK/证书；升级主节点并遍历 `C:\Program Files\XuOne\nodes.json` 中的所有附加节点（替换 exe + WinDivert、重启计划任务、`-check`），同时把旧 exe 备份为 `xuone-client.prev.exe`，重建包含全部节点的 `xu-one-clash.yaml`，最后经每个本地 SOCKS 端口测试 204。可传 `-Version v0.3.0` 指定版本。
+
 ```powershell
 # Windows，管理员 PowerShell
 irm https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/install-client.ps1 -OutFile $env:TEMP\install-client.ps1

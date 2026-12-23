@@ -80,6 +80,8 @@ jobs:
           cp scripts/add-node.ps1 dist/pkg/add-node.ps1
           cp scripts/onekey-windows.ps1 dist/pkg/onekey-windows.ps1
           cp scripts/onekey-windows.bat dist/pkg/onekey-windows.bat
+          cp scripts/upgrade-windows.ps1 dist/pkg/upgrade-windows.ps1
+          cp scripts/upgrade-windows.bat dist/pkg/upgrade-windows.bat
           (cd dist/pkg && zip -q -r ../XuOne-client-windows-amd64.zip .)
           ls -l dist
       - uses: actions/upload-artifact@v4
