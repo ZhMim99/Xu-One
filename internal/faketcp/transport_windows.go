@@ -12,6 +12,13 @@ import (
 	"unsafe"
 )
 
+// isTransientSendError reports temporary WinDivert send failures that should
+// be treated as packet loss. WinDivertSend failures on Windows are rare; the
+// raw-socket ENOBUFS case that motivated this hook was observed on Linux.
+func isTransientSendError(err error) bool {
+	return false
+}
+
 // WinDivert 2.2.x bindings. Layout verified against windivert.h shipped in
 // WinDivert-2.2.2-A:
 //

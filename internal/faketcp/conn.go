@@ -112,8 +112,8 @@ type peer struct {
 	sndNxt      uint32 // next sequence number we will put on the wire
 	rcvNxt      uint32 // next sequence number we expect from the peer (sent as ack)
 	lastSeen    time.Time
-	createdAt   time.Time // when the current SYN created/reset the state
-	established bool      // true only after an authenticated payload was received
+	createdAt   time.Time     // when the current SYN created/reset the state
+	established bool          // true only after an authenticated payload was received
 	halfElem    *list.Element // element in PacketConn.halfOpen while !established
 }
 
@@ -580,9 +580,38 @@ func (c *PacketConn) sendPeerLocked(p *peer, flags byte, payload []byte) error {
 	if flags&flagSYN != 0 {
 		seq = p.iss
 	}
-	err := c.tr.sendSeg(p.raddr, uint16(c.local.Port), p.raddr.Port(), seq, p.rcvNxt, flags, payload)
+	// Raw IP sockets can transiently fail with ENOBUFS/EAGAIN when a burst
+	// fills the kernel send buffer (for example, a 32 KiB TLS write split into
+	// ~28 KCP segments). FakeTCP is explicitly an unreliable datagram layer:
+	// retry a few times, then treat the segment as lost so KCP retransmits or
+	// FEC recovers it. Returning the error to kcp-go would make it treat this
+	// as a fatal socket error and surface a partial write to smux/TLS, which
+	// corrupts framing.
+	var err error
+	for attempt := 0; attempt < 500; attempt++ {
+		err = c.tr.sendSeg(p.raddr, uint16(c.local.Port), p.raddr.Port(), seq, p.rcvNxt, flags, payload)
+		if err == nil || !isTransientSendError(err) {
+			break
+		}
+		if attempt < 499 {
+			// Let the kernel/qdisc drain a slot instead of dropping bursts
+			// (which would cause a retransmission storm under FEC/window load).
+			time.Sleep(50 * time.Microsecond)
+		}
+	}
 	if err != nil {
 		c.stats.txErrors.Add(1)
+		if flags&flagPSH != 0 && isTransientSendError(err) {
+			// Drop as packet loss on the lossy path; keep sequence spaces
+			// moving because FakeTCP does not use seq for retransmission.
+			if flags&flagSYN != 0 {
+				p.sndNxt = p.iss + 1
+			} else {
+				p.sndNxt += uint32(len(payload))
+			}
+			p.lastSeen = time.Now()
+			return nil
+		}
 		return err // sequence numbers do not advance on a failed send
 	}
 	if flags&flagSYN != 0 {

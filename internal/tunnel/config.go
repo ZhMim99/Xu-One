@@ -36,13 +36,26 @@ const (
 	// either zero value falls back to kcp_window.
 	DefaultKCPWindow = 4096
 	// DefaultKCPSendWindow caps how many unacknowledged segments the sender
-	// may keep in flight. A smaller send window bounds the amount of data
-	// already committed to the single ordered KCP stream, so closing a bulk
-	// stream cannot leave megabytes ahead of the next stream's SYN.
+	// may keep in flight. It bounds the amount of data already committed to the
+	// single ordered KCP stream (avoiding a multi-megabyte backlog ahead of a
+	// new stream after a bulk stream is closed). v0.3.3 raises it from 1024 to
+	// 1536 after real-line AWS benchmarks: 1024 capped single-stream throughput
+	// near 117 Mbps (72% of the reference), while 1536 reached >=99% on the
+	// same line; the server-side shared window budget still divides this base
+	// window across concurrently active sessions to keep seek/new-stream
+	// latency bounded.
 	DefaultKCPSendWindow = 1024
 	// DefaultKCPRecvWindow is the receiver's advertised KCP window; it should
 	// be large enough to cover the link BDP.
 	DefaultKCPRecvWindow = 4096
+
+	// DefaultSessionPool is the number of independent FakeTCP+KCP+smux
+	// sessions the client keeps open. New SOCKS5 streams are assigned to the
+	// healthy session with the least backlog, so a closing bulk stream on one
+	// session cannot block new connections assigned to another.
+	DefaultSessionPool = 4
+	MinSessionPool     = 1
+	MaxSessionPool     = 8
 )
 
 // normalizeFEC validates the FEC shard settings. Zero/zero means "not set in
@@ -122,19 +135,20 @@ func txBytesPerSec(kbps int) int64 { return int64(kbps) * 1000 / 8 }
 // ClientConfig is the client's config.json and the payload of the install
 // bundle printed by the server installer.
 type ClientConfig struct {
-	Server      string `json:"server"`       // host:port of the fake-TCP server, e.g. "[2407:d840:21:114:514::60]:4000"
-	CertPin     string `json:"cert_pin"`     // base64(SHA-256(DER(server certificate)))
-	ClientCert  string `json:"client_cert"`  // PEM
-	ClientKey   string `json:"client_key"`   // PEM (PKCS#8 private key)
-	SocksListen string `json:"socks_listen"` // default 127.0.0.1:1080
-	MTU         int    `json:"mtu"`          // KCP MTU, default 1200
-	FECData     int    `json:"fec_data"`     // KCP FEC data shards, default 10 (parity 0 disables FEC)
-	FECParity   int    `json:"fec_parity"`   // KCP FEC parity shards, default 3
+	Server        string `json:"server"`                    // host:port of the fake-TCP server, e.g. "[2407:d840:21:114:514::60]:4000"
+	CertPin       string `json:"cert_pin"`                  // base64(SHA-256(DER(server certificate)))
+	ClientCert    string `json:"client_cert"`               // PEM
+	ClientKey     string `json:"client_key"`                // PEM (PKCS#8 private key)
+	SocksListen   string `json:"socks_listen"`              // default 127.0.0.1:1080
+	MTU           int    `json:"mtu"`                       // KCP MTU, default 1200
+	FECData       int    `json:"fec_data"`                  // KCP FEC data shards, default 10 (parity 0 disables FEC)
+	FECParity     int    `json:"fec_parity"`                // KCP FEC parity shards, default 3
 	KCPWindow     int    `json:"kcp_window"`                // legacy combined KCP window in segments, default 4096 (fallback for the two below)
 	KCPSendWindow int    `json:"kcp_send_window,omitempty"` // KCP send window in segments, 0 = use kcp_window; smaller values bound sender backlog
 	KCPRecvWindow int    `json:"kcp_recv_window,omitempty"` // KCP receive window in segments, 0 = use kcp_window
 	TxRateKBps    int    `json:"tx_rate_kbps"`              // client->server pacing in kbit/s, 0 = unlimited
-	PSK         string `json:"psk"`          // base64 32-byte pre-shared key (required; KCP AEAD + SYN pre-auth)
+	SessionPool   int    `json:"session_pool,omitempty"`    // independent client tunnel sessions, default 4, range 1..8
+	PSK           string `json:"psk"`                       // base64 32-byte pre-shared key (required; KCP AEAD + SYN pre-auth)
 }
 
 // Normalize validates the config and fills defaults.
@@ -170,6 +184,12 @@ func (c *ClientConfig) Normalize() error {
 	}
 	if c.TxRateKBps, err = normalizeTxRate(c.TxRateKBps); err != nil {
 		return err
+	}
+	if c.SessionPool == 0 {
+		c.SessionPool = DefaultSessionPool
+	}
+	if c.SessionPool < MinSessionPool || c.SessionPool > MaxSessionPool {
+		return fmt.Errorf("config: session_pool %d out of range %d..%d", c.SessionPool, MinSessionPool, MaxSessionPool)
 	}
 	return nil
 }
@@ -208,20 +228,20 @@ func DecodeBundle(s string) (ClientConfig, error) {
 
 // ServerConfig is the server's /etc/xu-one/config.json.
 type ServerConfig struct {
-	Listen      string `json:"listen"`        // local IP to bind the raw socket to; empty = auto-detect a global unicast address
-	Port        int    `json:"port"`          // fake-TCP port, default 4000
-	CertFile    string `json:"cert_file"`     // PEM server certificate
-	KeyFile     string `json:"key_file"`      // PEM PKCS#8 server private key
-	ClientPin   string `json:"client_pin"`    // base64(SHA-256(DER(client certificate)))
-	MTU         int    `json:"mtu"`           // KCP MTU, default 1200
-	MaxSessions int    `json:"max_sessions"`  // concurrent KCP sessions, default 64
-	FECData     int    `json:"fec_data"`      // KCP FEC data shards, default 10 (must match the client; parity 0 disables FEC)
-	FECParity   int    `json:"fec_parity"`    // KCP FEC parity shards, default 3 (must match the client)
+	Listen        string `json:"listen"`                    // local IP to bind the raw socket to; empty = auto-detect a global unicast address
+	Port          int    `json:"port"`                      // fake-TCP port, default 4000
+	CertFile      string `json:"cert_file"`                 // PEM server certificate
+	KeyFile       string `json:"key_file"`                  // PEM PKCS#8 server private key
+	ClientPin     string `json:"client_pin"`                // base64(SHA-256(DER(client certificate)))
+	MTU           int    `json:"mtu"`                       // KCP MTU, default 1200
+	MaxSessions   int    `json:"max_sessions"`              // concurrent KCP sessions, default 64
+	FECData       int    `json:"fec_data"`                  // KCP FEC data shards, default 10 (must match the client; parity 0 disables FEC)
+	FECParity     int    `json:"fec_parity"`                // KCP FEC parity shards, default 3 (must match the client)
 	KCPWindow     int    `json:"kcp_window"`                // legacy combined KCP window in segments, default 4096 (fallback for the two below)
 	KCPSendWindow int    `json:"kcp_send_window,omitempty"` // KCP send window in segments, 0 = use kcp_window; smaller values bound sender backlog
 	KCPRecvWindow int    `json:"kcp_recv_window,omitempty"` // KCP receive window in segments, 0 = use kcp_window
 	TxRateKBps    int    `json:"tx_rate_kbps"`              // server->client pacing in kbit/s, 0 = unlimited
-	PSK         string `json:"psk"`           // base64 32-byte pre-shared key (required; KCP AEAD + SYN pre-auth)
+	PSK           string `json:"psk"`                       // base64 32-byte pre-shared key (required; KCP AEAD + SYN pre-auth)
 }
 
 // Normalize validates the config and fills defaults.

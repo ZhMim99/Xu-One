@@ -39,10 +39,10 @@ func (s *safeBuf) String() string {
 }
 
 type v03Env struct {
-	dir                       string
-	sCert, sKey, cCert, cKey  []byte
-	sPin, cPin                string
-	echoAddr                  *net.TCPAddr
+	dir                      string
+	sCert, sKey, cCert, cKey []byte
+	sPin, cPin               string
+	echoAddr                 *net.TCPAddr
 }
 
 func newV03Env(t *testing.T) *v03Env {
@@ -331,6 +331,7 @@ func TestTunnelReconnectAfterServerRestart(t *testing.T) {
 		cancel1()
 		t.Fatalf("initial tunnel did not come up: %v\nclient log:\n%s", err, cliLog.String())
 	}
+	upsBefore := strings.Count(cliLog.String(), " up\n")
 
 	// Simulate server restart.
 	cancel1()
@@ -347,8 +348,8 @@ func TestTunnelReconnectAfterServerRestart(t *testing.T) {
 		cancel2()
 		t.Fatalf("client did not recover after server restart: %v\nclient log:\n%s\nserver2 log:\n%s", err, cliLog.String(), srvLog2.String())
 	}
-	if n := strings.Count(cliLog.String(), "tunnel up"); n < 2 {
-		t.Fatalf("expected client to log 'tunnel up' again after restart, got %d times:\n%s", n, cliLog.String())
+	if n := strings.Count(cliLog.String(), " up\n"); n <= upsBefore {
+		t.Fatalf("expected client session pool to rebuild after restart (up logs %d -> %d):\n%s", upsBefore, n, cliLog.String())
 	}
 	cancel2()
 	<-srvErr2
@@ -393,7 +394,7 @@ func TestTunnelWrongPSK(t *testing.T) {
 	deadline := time.Now().Add(15 * time.Second)
 	ok := false
 	for time.Now().Before(deadline) {
-		if strings.Contains(cliLog.String(), "tunnel connect failed") && strings.Contains(cliLog.String(), "timed out") {
+		if strings.Contains(cliLog.String(), "connect failed") && strings.Contains(cliLog.String(), "timed out") {
 			m := re.FindStringSubmatch(lastStatsLine(srvLog.String()))
 			if len(m) == 2 {
 				if n, _ := strconv.Atoi(m[1]); n > 0 {

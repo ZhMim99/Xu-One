@@ -17,31 +17,34 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/ZhMim99/Xu-One/internal/faketcp"
 )
 
 // TestBulkDownloadSeekNewConnection covers the "video seek stalls the tunnel"
-// regression: several bulk download streams saturate a lossy, rate-limited
-// path, then all old streams are closed (browser seek) and a new SOCKS5
-// CONNECT must complete within 3 seconds while the smux/KCP buffers stay large.
+// regression with a continuous-seek soak: for at least 2 minutes it repeatedly
+// opens several bulk download streams, lets them pull data, closes all of them
+// (browser seek / stream cancel) and immediately opens a fresh batch plus a
+// small request connection. Every new SOCKS5 connection must complete within
+// 3 seconds. The client uses the default session pool (4 independent
+// FakeTCP+KCP+smux sessions; override with XU_STALL_POOL=1..8).
 //
 // Run the netem-shaped version inside an isolated netns (FakeTCP port 34131):
 //
 //	tc qdisc add dev lo root handle 1: prio bands 3
-//	tc qdisc add dev lo parent 1:3 handle 30: netem limit 1000 delay 100ms 20ms loss 5% rate 4mbit
+//	tc qdisc add dev lo parent 1:3 handle 30: netem limit 100000 delay 100ms loss 5% rate 20mbit
 //	tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip dport 34131 0xffff flowid 1:3
 //	tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip sport 34131 0xffff flowid 1:3
-//	XU_STALL_SATURATE_MS=8000 XU_STALL_PAUSE_MS=4000 ./tunnel.test -test.run TestBulkDownloadSeekNewConnection -test.v
+//	./tunnel.test -test.run TestBulkDownloadSeekNewConnection -test.v -test.timeout 300s
 //
-// Without netem it still runs as a fast loopback smoke test. Tunables via env:
-// XU_STALL_STREAMS, XU_STALL_SATURATE_MS, XU_STALL_PAUSE_MS, XU_STALL_TX_RATE,
-// XU_STALL_CLIENT_TX_RATE, XU_STALL_TARGET_KBPS, XU_STALL_FEC_DATA,
-// XU_STALL_FEC_PARITY, XU_STALL_WINDOW.
+// Without netem it still runs as a loopback soak. Tunables via env:
+// XU_STALL_SECONDS (default 120), XU_STALL_STREAMS (4), XU_STALL_ROUND_MS
+// (2000), XU_STALL_POOL (4), XU_STALL_TX_RATE, XU_STALL_CLIENT_TX_RATE,
+// XU_STALL_TARGET_KBPS, XU_STALL_FEC_DATA, XU_STALL_FEC_PARITY,
+// XU_STALL_WINDOW, XU_STALL_SENDWIN, XU_STALL_RECVWIN.
 func TestBulkDownloadSeekNewConnection(t *testing.T) {
 	nStreams := envInt("XU_STALL_STREAMS", 4)
-	satMs := envInt("XU_STALL_SATURATE_MS", 8000)
-	pauseMs := envInt("XU_STALL_PAUSE_MS", 4000)
+	durationSec := envInt("XU_STALL_SECONDS", 120)
+	roundMs := envInt("XU_STALL_ROUND_MS", 2000)
+	poolSize := envInt("XU_STALL_POOL", DefaultSessionPool)
 	serverTxRate := envInt("XU_STALL_TX_RATE", 0)
 	clientTxRate := envInt("XU_STALL_CLIENT_TX_RATE", 0)
 	targetRate := int64(envInt("XU_STALL_TARGET_KBPS", 0)) * 1000 / 8
@@ -50,6 +53,12 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 	window := envInt("XU_STALL_WINDOW", DefaultKCPWindow)
 	sendWin := envInt("XU_STALL_SENDWIN", 0)
 	recvWin := envInt("XU_STALL_RECVWIN", 0)
+	if durationSec < 1 {
+		durationSec = 1
+	}
+	if roundMs < 200 {
+		roundMs = 200
+	}
 
 	logger := log.New(testLogger{t}, "", log.Lmicroseconds)
 	bt := startBulkTarget(t, targetRate)
@@ -100,20 +109,20 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 	defer cancel()
 
 	srv, err := NewServer(ServerConfig{
-		Listen:      "127.0.0.1",
-		Port:        fakePort,
-		CertFile:    filepath.Join(dir, "server.crt"),
-		KeyFile:     filepath.Join(dir, "server.key"),
-		ClientPin:   cPin,
-		MTU:         DefaultMTU,
-		MaxSessions: 8,
-		FECData:     feat,
-		FECParity:   fecp,
+		Listen:        "127.0.0.1",
+		Port:          fakePort,
+		CertFile:      filepath.Join(dir, "server.crt"),
+		KeyFile:       filepath.Join(dir, "server.key"),
+		ClientPin:     cPin,
+		MTU:           DefaultMTU,
+		MaxSessions:   32,
+		FECData:       feat,
+		FECParity:     fecp,
 		KCPWindow:     window,
 		KCPSendWindow: sendWin,
 		KCPRecvWindow: recvWin,
 		TxRateKBps:    serverTxRate,
-		PSK:         testPSK,
+		PSK:           testPSK,
 	}, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -130,19 +139,20 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 	_ = probe.Close()
 
 	cli, err := NewClient(ClientConfig{
-		Server:      net.JoinHostPort("127.0.0.1", strconv.Itoa(fakePort)),
-		CertPin:     sPin,
-		ClientCert:  string(cCert),
-		ClientKey:   string(cKey),
-		SocksListen: socksAddr,
-		MTU:         DefaultMTU,
-		FECData:     feat,
-		FECParity:   fecp,
+		Server:        net.JoinHostPort("127.0.0.1", strconv.Itoa(fakePort)),
+		CertPin:       sPin,
+		ClientCert:    string(cCert),
+		ClientKey:     string(cKey),
+		SocksListen:   socksAddr,
+		MTU:           DefaultMTU,
+		FECData:       feat,
+		FECParity:     fecp,
 		KCPWindow:     window,
 		KCPSendWindow: sendWin,
 		KCPRecvWindow: recvWin,
 		TxRateKBps:    clientTxRate,
-		PSK:         testPSK,
+		SessionPool:   poolSize,
+		PSK:           testPSK,
 	}, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +169,7 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 	}
 
-	// Wait for the tunnel and record a baseline new-connection time.
+	// Wait for at least one pool session and record a baseline new connection.
 	var baseLat time.Duration
 	deadline := time.Now().Add(25 * time.Second)
 	for {
@@ -175,14 +185,21 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	t.Logf("tunnel up: baseline_new_conn=%s send_win=%d recv_win=%d fec=%d/%d server_tx_rate=%d client_tx_rate=%d",
-		baseLat.Round(time.Millisecond), cli.cfg.KCPSendWindow, cli.cfg.KCPRecvWindow, feat, fecp, serverTxRate, clientTxRate)
+	// Give the rest of the pool a moment to finish its handshakes.
+	waitUntil := time.Now().Add(5 * time.Second)
+	for cli.healthySessionCount() < poolSize && time.Now().Before(waitUntil) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Logf("tunnel up: baseline_new_conn=%s pool=%d healthy=%d send_win=%d recv_win=%d fec=%d/%d server_tx_rate=%d client_tx_rate=%d",
+		baseLat.Round(time.Millisecond), poolSize, cli.healthySessionCount(),
+		cli.cfg.KCPSendWindow, cli.cfg.KCPRecvWindow, feat, fecp, serverTxRate, clientTxRate)
 
 	// 1s monitor of what is flowing through the tunnel.
 	monStop := make(chan struct{})
 	var monWG sync.WaitGroup
 	var lastRx uint64
 	var lastSnmp kcpSnmp
+	var lastBytes atomic.Int64
 	monWG.Add(1)
 	start := time.Now()
 	go func() {
@@ -195,113 +212,155 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 				return
 			case <-tk.C:
 				var rx, tx, dropped uint64
-				if pc := diagClientPC(cli); pc != nil {
-					st := pc.Stats()
-					rx, tx, dropped = st.RxBytes, st.TxBytes, st.RxDropped
+				if cli != nil {
+					rx, tx, dropped = cli.rawTotals()
 				}
 				sn := readKCPSnmp()
-				t.Logf("t=%.1fs client_rx_total=%d rx_delta=%d client_tx_total=%d rx_dropped=%d | kcp retrans_delta=%d lost_delta=%d fec_rec_delta=%d out_delta=%d in_delta=%d",
-					time.Since(start).Seconds(), rx, int64(rx-lastRx), tx, dropped,
+				t.Logf("t=%.1fs client_rx_total=%d rx_delta=%d client_tx_total=%d rx_dropped=%d round_bytes_total=%d | kcp retrans_delta=%d lost_delta=%d fec_rec_delta=%d out_delta=%d in_delta=%d | pool_healthy=%d/%d",
+					time.Since(start).Seconds(), rx, int64(rx-lastRx), tx, dropped, lastBytes.Load(),
 					sn.RetransSegs-lastSnmp.RetransSegs, sn.LostSegs-lastSnmp.LostSegs,
-					sn.FECRecovered-lastSnmp.FECRecovered, sn.OutSegs-lastSnmp.OutSegs, sn.InSegs-lastSnmp.InSegs)
+					sn.FECRecovered-lastSnmp.FECRecovered, sn.OutSegs-lastSnmp.OutSegs, sn.InSegs-lastSnmp.InSegs,
+					cli.healthySessionCount(), len(cli.slots))
 				lastRx = rx
 				lastSnmp = sn
 			}
 		}
 	}()
 
-	// 2) Open several bulk download streams ("video ranges") concurrently, as a
-	// player does at playback start, then let them saturate the tunnel.
-	var oldRead atomic.Int64
-	oldConns := make([]net.Conn, nStreams)
-	var oldWG sync.WaitGroup
-	var connectWG sync.WaitGroup
-	openStart := time.Now()
-	for i := 0; i < nStreams; i++ {
-		connectWG.Add(1)
-		go func(i int) {
-			defer connectWG.Done()
-			c, lat, err := socksConnectDeadline(socksAddr, bt.addr, 20*time.Second)
-			if err != nil {
-				t.Errorf("old stream %d connect failed after %s: %v", i, lat.Round(time.Millisecond), err)
-				return
+	type attempt struct {
+		c   net.Conn
+		lat time.Duration
+		err error
+	}
+	deadlineAt := start.Add(time.Duration(durationSec) * time.Second)
+	rounds, totalConns, failures, failedRounds := 0, 0, 0, 0
+	var maxConnLat time.Duration
+	var totalBytes atomic.Int64
+	var sumLat time.Duration
+	worstRound := 0
+
+	for round := 1; time.Since(start) < time.Duration(durationSec)*time.Second; round++ {
+		rounds = round
+		rStart := time.Now()
+
+		// Open nStreams bulk streams + 1 small request connection concurrently.
+		atts := make([]attempt, nStreams+1)
+		var wg sync.WaitGroup
+		for i := 0; i < len(atts); i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				target := bt.addr
+				if i == nStreams {
+					target = smallAddr
+				}
+				c, lat, err := socksConnectDeadline(socksAddr, target, 5*time.Second)
+				atts[i] = attempt{c: c, lat: lat, err: err}
+			}(i)
+		}
+		wg.Wait()
+
+		// Start readers for successful bulk connections; close the small one.
+		var readers sync.WaitGroup
+		var roundBytes atomic.Int64
+		for i, a := range atts {
+			totalConns++
+			if a.err != nil || a.lat > 3*time.Second {
+				failures++
+				if a.c != nil {
+					_ = a.c.Close()
+				}
+				if a.err != nil {
+					t.Logf("continuous seek round=%d conn=%d FAILED after %s: %v", round, i, a.lat.Round(time.Millisecond), a.err)
+				} else {
+					t.Logf("continuous seek round=%d conn=%d TOO SLOW: %s (>3s)", round, i, a.lat.Round(time.Millisecond))
+				}
+				continue
 			}
-			t.Logf("old stream %d connected in %s", i, lat.Round(time.Millisecond))
-			oldConns[i] = c
-			oldWG.Add(1)
+			if a.lat > maxConnLat {
+				maxConnLat = a.lat
+				worstRound = round
+			}
+			sumLat += a.lat
+			if i == nStreams {
+				_ = a.c.Close()
+				continue
+			}
+			readers.Add(1)
 			go func(c net.Conn) {
-				defer oldWG.Done()
+				defer readers.Done()
 				buf := make([]byte, 64<<10)
 				for {
 					n, err := c.Read(buf)
 					if n > 0 {
-						oldRead.Add(int64(n))
+						roundBytes.Add(int64(n))
+						totalBytes.Add(int64(n))
 					}
 					if err != nil {
 						return
 					}
 				}
-			}(c)
-		}(i)
-	}
-	connectWG.Wait()
-	t.Logf("old streams opened: total=%s active_bulk_conns=%d target_active_conns=%d",
-		time.Since(openStart).Round(time.Millisecond), countNonNil(oldConns), bt.active.Load())
-	time.Sleep(time.Duration(satMs) * time.Millisecond)
-	t.Logf("saturation done: elapsed=%dms old_stream_bytes_read=%d target_active_conns=%d",
-		satMs, oldRead.Load(), bt.active.Load())
-
-	// 3) Seek: browser cancels old range requests and immediately opens a new one.
-	rxBeforeClose := uint64(0)
-	if pc := diagClientPC(cli); pc != nil {
-		rxBeforeClose = pc.Stats().RxBytes
-	}
-	closeAt := time.Now()
-	for _, c := range oldConns {
-		if c != nil {
-			_ = c.Close()
+			}(a.c)
 		}
-	}
-	newC, newLat, newErr := socksConnectDeadline(socksAddr, smallAddr, 25*time.Second)
-	rxAfterAttempt := uint64(0)
-	if pc := diagClientPC(cli); pc != nil {
-		rxAfterAttempt = pc.Stats().RxBytes
-	}
-	sn := readKCPSnmp()
-	t.Logf("seek new-connection: elapsed_since_close=%s latency=%s err=%v rx_bytes_arrived_after_close=%d target_active_conns=%d | cumulative kcp retrans=%d lost=%d fec_rec=%d",
-		time.Since(closeAt).Round(time.Millisecond), newLat.Round(time.Millisecond), newErr,
-		int64(rxAfterAttempt-rxBeforeClose), bt.active.Load(), sn.RetransSegs, sn.LostSegs, sn.FECRecovered)
-	if newErr != nil {
-		t.Errorf("new connection after seek failed: %v (latency %s)", newErr, newLat.Round(time.Millisecond))
-	} else {
-		_ = newC.Close()
-	}
-	if newLat > 3*time.Second {
-		t.Errorf("new connection after seek took %s, want < 3s", newLat.Round(time.Millisecond))
-	}
-
-	// 4) "Stop playback for a few seconds": no active streams, then retry.
-	t.Logf("pausing %dms (playback stopped)", pauseMs)
-	time.Sleep(time.Duration(pauseMs) * time.Millisecond)
-	rxBeforePauseRetry := uint64(0)
-	if pc := diagClientPC(cli); pc != nil {
-		rxBeforePauseRetry = pc.Stats().RxBytes
-	}
-	c3, lat3, err3 := socksConnectDeadline(socksAddr, smallAddr, 25*time.Second)
-	rxAfterPauseRetry := uint64(0)
-	if pc := diagClientPC(cli); pc != nil {
-		rxAfterPauseRetry = pc.Stats().RxBytes
-	}
-	t.Logf("after pause new-connection: latency=%s err=%v rx_arrived_during_attempt=%d target_active_conns=%d",
-		lat3.Round(time.Millisecond), err3, int64(rxAfterPauseRetry-rxBeforePauseRetry), bt.active.Load())
-	if err3 != nil {
-		t.Errorf("new connection after pause failed: %v", err3)
-	} else {
-		_ = c3.Close()
+		if failures > 0 {
+			failedRounds++
+		}
+		// Let the streams pull data for roundMs, then cancel them all at once
+		// (browser seek) and immediately loop to open the next batch.
+		time.Sleep(time.Duration(roundMs) * time.Millisecond)
+		endWait := time.Now().Add(2 * time.Second)
+		for _, a := range atts {
+			if a.c != nil {
+				_ = a.c.Close()
+			}
+		}
+		doneCh := make(chan struct{})
+		go func() { readers.Wait(); close(doneCh) }()
+		select {
+		case <-doneCh:
+		case <-time.After(time.Until(endWait)):
+		}
+		lastBytes.Store(totalBytes.Load())
+		rb := roundBytes.Load()
+		t.Logf("continuous seek round=%d elapsed=%s duration=%s new_conns=%d failures=%d max_connect_ms=%d round_mb=%.2f target_active=%d pool_healthy=%d/%d round_overhead=%s",
+			round, time.Since(start).Round(time.Second), time.Since(rStart).Round(time.Millisecond), len(atts), failures,
+			func() int64 {
+				var m time.Duration
+				for _, a := range atts {
+					if a.lat > m {
+						m = a.lat
+					}
+				}
+				return m.Milliseconds()
+			}(), float64(rb)/(1<<20), bt.active.Load(), cli.healthySessionCount(), len(cli.slots),
+			(time.Since(rStart) - time.Duration(roundMs)*time.Millisecond).Round(time.Millisecond))
+		if failedRounds >= 3 {
+			t.Logf("continuous seek: aborting after %d failed rounds", failedRounds)
+			break
+		}
+		if time.Now().After(deadlineAt) {
+			break
+		}
 	}
 
 	close(monStop)
 	monWG.Wait()
+	okConns := totalConns - failures
+	avg := time.Duration(0)
+	if okConns > 0 {
+		avg = sumLat / time.Duration(okConns)
+	}
+	t.Logf("continuous seek summary: duration=%s rounds=%d connections=%d ok=%d failures=%d max_connect=%s (round %d) avg_connect=%s total_mb=%.2f target_active=%d pool_healthy=%d/%d",
+		time.Since(start).Round(time.Second), rounds, totalConns, okConns, failures,
+		maxConnLat.Round(time.Millisecond), worstRound, avg.Round(time.Millisecond),
+		float64(totalBytes.Load())/(1<<20), bt.active.Load(), cli.healthySessionCount(), len(cli.slots))
+	if failures > 0 {
+		t.Errorf("%d new connection(s) failed or took >3s (max %s)", failures, maxConnLat.Round(time.Millisecond))
+	}
+	if time.Since(start) < time.Duration(durationSec)*time.Second-2*time.Second {
+		t.Errorf("continuous seek ran only %s, want %ds", time.Since(start).Round(time.Second), durationSec)
+	}
+
 	cancel()
 	select {
 	case <-cliErr:
@@ -317,17 +376,17 @@ func TestBulkDownloadSeekNewConnection(t *testing.T) {
 
 type bulkTarget struct {
 	addr   *net.TCPAddr
-	ln     net.Listener
-	active atomic.Int64
+	active atomic.Int32
 }
 
+// startBulkTarget starts a local TCP server that writes continuous data to
+// every accepted connection (optionally rate-limited per connection).
 func startBulkTarget(t *testing.T, maxRateBytes int64) *bulkTarget {
-	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	bt := &bulkTarget{addr: ln.Addr().(*net.TCPAddr), ln: ln}
+	bt := &bulkTarget{addr: ln.Addr().(*net.TCPAddr)}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -415,20 +474,4 @@ func envInt(name string, def int) int {
 		}
 	}
 	return def
-}
-
-func diagClientPC(cli *Client) *faketcp.PacketConn {
-	cli.statMu.Lock()
-	defer cli.statMu.Unlock()
-	return cli.pc
-}
-
-func countNonNil(cs []net.Conn) int {
-	n := 0
-	for _, c := range cs {
-		if c != nil {
-			n++
-		}
-	}
-	return n
 }

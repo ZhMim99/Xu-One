@@ -3,8 +3,10 @@ package tunnel
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
@@ -59,13 +61,14 @@ func newSmuxConfig() *smux.Config {
 // Server accepts FakeTCP/KCP sessions, authenticates them with pinned mutual
 // TLS 1.3 and proxies each smux stream to the requested TCP target.
 type Server struct {
-	cfg          ServerConfig
-	tlsConf      *tls.Config
-	logger       *log.Logger
-	slots        *sessionSlots
-	block        kcp.BlockCrypt
-	synAuth      *synAuth
-	verifyIn     func([]byte) bool // authenticates inbound (client->server) KCP payloads
+	cfg      ServerConfig
+	tlsConf  *tls.Config
+	logger   *log.Logger
+	slots    *sessionSlots
+	block    kcp.BlockCrypt
+	synAuth  *synAuth
+	verifyIn func([]byte) bool // authenticates inbound (client->server) KCP payloads
+	txBudget *serverWindowBudget
 
 	// AllowLocalTargets allows dialing loopback/private/link-local targets.
 	// It exists only for tests; never enable it on a real server.
@@ -105,13 +108,14 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 		logger = log.New(os.Stdout, "", log.LstdFlags)
 	}
 	return &Server{
-		cfg:       cfg,
-		tlsConf:   tlsConf,
-		logger:    logger,
-		slots:     newSessionSlots(cfg.MaxSessions),
-		block:     block,
-		synAuth:   synAuth,
-		verifyIn:  verifyIn,
+		cfg:      cfg,
+		tlsConf:  tlsConf,
+		logger:   logger,
+		slots:    newSessionSlots(cfg.MaxSessions),
+		block:    block,
+		synAuth:  synAuth,
+		verifyIn: verifyIn,
+		txBudget: newServerWindowBudget(cfg.KCPSendWindow, cfg.KCPRecvWindow),
 	}, nil
 }
 
@@ -214,6 +218,8 @@ func (s *Server) handleSession(kc *kcp.UDPSession) {
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	s.slots.markAuthenticated(kc)
+	budgetSession := s.txBudget.register(kc)
+	defer s.txBudget.unregister(budgetSession)
 
 	sm, err := smux.Server(tlsConn, newSmuxConfig())
 	if err != nil {
@@ -229,15 +235,32 @@ func (s *Server) handleSession(kc *kcp.UDPSession) {
 		if err != nil {
 			return
 		}
-		go s.handleStream(stream, remote)
+		go s.handleStream(sm, stream, remote, budgetSession)
 	}
 }
 
-func (s *Server) handleStream(stream *smux.Stream, session string) {
+func (s *Server) handleStream(sess *smux.Session, stream *smux.Stream, session string, budgetSession *budgetSession) {
 	defer stream.Close()
 
 	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
-	atyp, addr, port, err := ReadRequest(stream)
+	var first [1]byte
+	if _, err := io.ReadFull(stream, first[:]); err != nil {
+		s.logger.Printf("session %s: bad request: %v", session, err)
+		return
+	}
+	if first[0] == 0 {
+		// Control stream: [atyp=0] followed by 4-byte big-endian stream IDs to
+		// cancel. It carries no target traffic and is not counted as an active
+		// budget stream.
+		_ = stream.SetReadDeadline(time.Time{})
+		s.handleControlStream(stream, budgetSession)
+		return
+	}
+	s.txBudget.addActive(budgetSession, 1)
+	defer s.txBudget.addActive(budgetSession, -1)
+
+	atyp := first[0]
+	addr, port, err := readRequestAfterATYP(stream, atyp)
 	if err != nil {
 		s.logger.Printf("session %s: bad request: %v", session, err)
 		return
@@ -251,13 +274,46 @@ func (s *Server) handleStream(stream *smux.Stream, session string) {
 		_, _ = stream.Write([]byte{ReplyFailure})
 		return
 	}
+	streamID := stream.ID()
+	cancelFn := func() {
+		_ = conn.Close()
+		_ = stream.Close()
+	}
+	budgetSession.addCancel(streamID, cancelFn)
+	defer budgetSession.removeCancel(streamID)
 	if _, err := stream.Write([]byte{ReplyOK}); err != nil {
 		_ = conn.Close()
+		_ = sess.Close()
 		return
 	}
-	Relay(stream, conn)
+	if RelayHalfCloseIdle(stream, conn, serverHalfCloseIdle) {
+		// A failed/short write into the smux stream can leave a partial frame;
+		// close the whole session so the peer's recvLoop cannot stall waiting
+		// for bytes that will never arrive.
+		_ = sess.Close()
+	}
 	_ = conn.Close()
 }
+
+// handleControlStream reads cancel requests (4-byte stream IDs) sent by the
+// client over a session's control stream and closes the corresponding target
+// connection immediately. This prevents a cancelled bulk download from
+// continuing to feed stale bytes into the smux/KCP queue ahead of new streams.
+func (s *Server) handleControlStream(stream *smux.Stream, budgetSession *budgetSession) {
+	defer stream.Close()
+	var buf [4]byte
+	for {
+		if _, err := io.ReadFull(stream, buf[:]); err != nil {
+			return
+		}
+		budgetSession.cancel(binary.BigEndian.Uint32(buf[:]))
+	}
+}
+
+// serverHalfCloseIdle is how long a server-side target connection may sit
+// without moving data after the client half-closed the stream (e.g. browser
+// cancelled a range request) before it is closed.
+const serverHalfCloseIdle = 10 * time.Second
 
 var errBlockedTarget = errors.New("target address is not allowed (private, loopback or link-local)")
 

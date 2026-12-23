@@ -12,6 +12,16 @@ import (
 	"unsafe"
 )
 
+// isTransientSendError reports raw-socket send failures that represent
+// temporary kernel buffer pressure and should be treated as packet loss (or
+// retried briefly) rather than fatal connection errors.
+func isTransientSendError(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EWOULDBLOCK) ||
+		errors.Is(err, syscall.ENOMEM)
+}
+
 // linuxTransport sends and receives raw TCP packets through an
 // AF_INET/AF_INET6 SOCK_RAW socket with IPPROTO_TCP. The kernel strips the IP
 // header on receive (verified for IPv4 with Go 1.23 on Linux 6.6; IPv6 raw

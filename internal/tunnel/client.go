@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,22 +22,18 @@ import (
 )
 
 // Client exposes a local SOCKS5 proxy and forwards every connection through a
-// FakeTCP/KCP tunnel to the server.
+// pool of independent FakeTCP/KCP tunnels to the server.
 type Client struct {
-	cfg     ClientConfig
-	tlsConf *tls.Config
-	logger  *log.Logger
-	block   kcp.BlockCrypt
-	synAuth *synAuth
+	cfg      ClientConfig
+	tlsConf  *tls.Config
+	logger   *log.Logger
+	block    kcp.BlockCrypt
+	synAuth  *synAuth
 	verifyIn func([]byte) bool // authenticates inbound (server->client) KCP payloads
 
-	mu   sync.RWMutex
-	sess *smux.Session
-
-	// Current tunnel layers, used by statsLoop (5s counters).
-	statMu sync.Mutex
-	pc     *faketcp.PacketConn
-	ks     *kcp.UDPSession
+	slots     []*sessionSlot
+	assignSeq atomic.Uint64
+	lastDiag  atomic.Int64
 }
 
 // NewClient validates the config and builds the pinned TLS client config.
@@ -63,26 +60,31 @@ func NewClient(cfg ClientConfig, logger *log.Logger) (*Client, error) {
 	if logger == nil {
 		logger = log.New(os.Stdout, "", log.LstdFlags)
 	}
-	return &Client{cfg: cfg, tlsConf: tlsConf, logger: logger, block: block, synAuth: synAuth, verifyIn: verifyIn}, nil
+	slots := make([]*sessionSlot, cfg.SessionPool)
+	for i := range slots {
+		slots[i] = &sessionSlot{id: i}
+	}
+	return &Client{cfg: cfg, tlsConf: tlsConf, logger: logger, block: block, synAuth: synAuth, verifyIn: verifyIn, slots: slots}, nil
 }
 
-// Run starts the SOCKS5 listener and keeps the tunnel connected until ctx is
-// cancelled.
+// Run starts the SOCKS5 listener and keeps the tunnel pool connected until
+// ctx is cancelled.
 func (c *Client) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", c.cfg.SocksListen)
 	if err != nil {
 		return fmt.Errorf("listen SOCKS5 on %s: %w", c.cfg.SocksListen, err)
 	}
 	defer ln.Close()
-	c.logger.Printf("SOCKS5 proxy listening on %s -> tunnel to %s (FakeTCP+SYN-HMAC, KCP XChaCha20-Poly1305 fec=%d/%d kcp_send=%d kcp_recv=%d mtu=%d tx_rate=%dkbps)",
-		ln.Addr(), c.cfg.Server, c.cfg.FECData, c.cfg.FECParity, c.cfg.KCPSendWindow, c.cfg.KCPRecvWindow, c.cfg.MTU, c.cfg.TxRateKBps)
+	c.logger.Printf("SOCKS5 proxy listening on %s -> tunnel to %s (pool=%d FakeTCP+SYN-HMAC, KCP XChaCha20-Poly1305 fec=%d/%d kcp_send=%d kcp_recv=%d mtu=%d tx_rate=%dkbps)",
+		ln.Addr(), c.cfg.Server, c.cfg.SessionPool, c.cfg.FECData, c.cfg.FECParity, c.cfg.KCPSendWindow, c.cfg.KCPRecvWindow, c.cfg.MTU, c.cfg.TxRateKBps)
 
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
+		go c.closeAll()
 	}()
 	go c.statsLoop(ctx)
-	go c.maintain(ctx)
+	go c.maintainPool(ctx)
 
 	for {
 		conn, err := ln.Accept()
@@ -100,33 +102,19 @@ func (c *Client) Run(ctx context.Context) error {
 // pinning) and closes it again. It is used by `xuone-client -check`.
 func (c *Client) Check(ctx context.Context) error {
 	start := time.Now()
-	sm, cleanup, err := c.dialOnce(ctx)
+	d, err := c.dialOnce(ctx)
 	if err != nil {
 		return err
 	}
-	cleanup()
+	d.cleanup()
 	c.logger.Printf("tunnel check ok in %s (FakeTCP handshake + TLS 1.3 mutual pinning + smux)", time.Since(start).Round(time.Millisecond))
-	_ = sm
 	return nil
 }
 
-func (c *Client) setSession(s *smux.Session) {
-	c.mu.Lock()
-	c.sess = s
-	c.mu.Unlock()
-}
-
-func (c *Client) setCurrent(pc *faketcp.PacketConn, ks *kcp.UDPSession) {
-	c.statMu.Lock()
-	c.pc = pc
-	c.ks = ks
-	c.statMu.Unlock()
-}
-
-// statsLoop prints KCP retransmission / loss / FEC-recovery counters and the
-// FakeTCP receive-drop counter every statsInterval (5s). KCP counters are
-// process-wide (kcp-go keeps them in kcp.DefaultSnmp); rx_dropped counts
-// datagrams dropped locally because the FakeTCP inbox was full.
+// statsLoop prints KCP retransmission / loss / FEC-recovery counters, the
+// aggregate FakeTCP receive-drop counter and a per-session pool summary every
+// statsInterval (5s). KCP retrans/lost/FEC counters are process-wide
+// (kcp-go keeps them in kcp.DefaultSnmp); WaitSnd and SRTT are per session.
 func (c *Client) statsLoop(ctx context.Context) {
 	t := time.NewTicker(statsInterval)
 	defer t.Stop()
@@ -135,89 +123,63 @@ func (c *Client) statsLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			c.statMu.Lock()
-			pc, ks := c.pc, c.ks
-			c.statMu.Unlock()
 			ksn := readKCPSnmp()
+			snaps := c.poolSnapshots()
 			var rxDropped, rxReplay, rxBadAuth uint64
 			var srtt int32
 			var rto uint32
-			if pc != nil {
-				st := pc.Stats()
-				rxDropped = st.RxDropped
-				rxReplay = st.RxReplay
-				rxBadAuth = st.RxBadAuth
-			}
-			if ks != nil {
-				srtt = ks.GetSRTT()
-				rto = ks.GetRTO()
+			up, healthy := 0, 0
+			var per strings.Builder
+			for i, s := range snaps {
+				if s.Up {
+					up++
+				}
+				if s.Healthy {
+					healthy++
+				}
+				rxDropped += s.RxDropped
+				rxReplay += s.RxReplay
+				rxBadAuth += s.RxBadAuth
+				if s.SRTT > srtt {
+					srtt = s.SRTT
+				}
+				if s.RTO > rto {
+					rto = s.RTO
+				}
+				if i > 0 {
+					per.WriteByte(' ')
+				}
+				fmt.Fprintf(&per, "%d:%s a=%d ws=%d srtt=%d", s.ID, upState(s), s.Active, s.WaitSnd, s.SRTT)
 			}
 			goro, heap := runtimeStats()
-			c.logger.Printf("kcp stats retrans=%d lost=%d fec_recovered=%d fec_errs=%d bad_crypto=%d rx_dropped=%d rx_replay=%d rx_bad_auth=%d in_seg=%d out_seg=%d srtt_ms=%d rto_ms=%d connected=%t goroutines=%d heap_mb=%.1f",
-				ksn.RetransSegs, ksn.LostSegs, ksn.FECRecovered, ksn.FECErrs, ksn.BadCrypto, rxDropped, rxReplay, rxBadAuth, ksn.InSegs, ksn.OutSegs, srtt, rto, ks != nil, goro, heap)
+			c.logger.Printf("kcp stats retrans=%d lost=%d fec_recovered=%d fec_errs=%d bad_crypto=%d rx_dropped=%d rx_replay=%d rx_bad_auth=%d in_seg=%d out_seg=%d srtt_ms=%d rto_ms=%d connected=%t pool_up=%d/%d pool_healthy=%d goroutines=%d heap_mb=%.1f pool=[%s]",
+				ksn.RetransSegs, ksn.LostSegs, ksn.FECRecovered, ksn.FECErrs, ksn.BadCrypto, rxDropped, rxReplay, rxBadAuth, ksn.InSegs, ksn.OutSegs, srtt, rto, healthy > 0, up, len(snaps), healthy, goro, heap, per.String())
 		}
 	}
 }
 
-func (c *Client) getSession() *smux.Session {
-	c.mu.RLock()
-	s := c.sess
-	c.mu.RUnlock()
-	return s
-}
-
-// maintain dials the tunnel and re-dials whenever the session dies.
-func (c *Client) maintain(ctx context.Context) {
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		sm, cleanup, err := c.dialOnce(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			c.logger.Printf("tunnel connect failed: %v (retrying in 2s)", err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-			}
-			continue
-		}
-		c.setSession(sm)
-		c.logger.Printf("tunnel up")
-		select {
-		case <-sm.CloseChan():
-			c.logger.Printf("tunnel closed by peer or keepalive timeout: reconnecting")
-		case <-ctx.Done():
-		}
-		c.setSession(nil)
-		cleanup()
-		if ctx.Err() != nil {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Second):
-		}
+func upState(s poolSessionSnapshot) string {
+	switch {
+	case !s.Up:
+		return "down"
+	case !s.Healthy:
+		return "bad"
+	default:
+		return "up"
 	}
 }
 
 // clientIdleTimeout is how long the client tolerates receiving no bytes at all
-// from the server before treating the tunnel as dead and reconnecting. smux on
-// both ends sends a keepalive NOP every 10s, so a healthy link (even idle or
-// lossy) always delivers inbound bytes well within this window. Without this
-// watchdog smux only notices a dead peer after two 30s keepalive intervals
-// (~60s), which made recovery after a server restart take about a minute.
+// from the server before treating a tunnel session as dead and reconnecting.
+// smux on both ends sends a keepalive NOP every 10s, so a healthy link (even
+// idle or lossy) always delivers inbound bytes well within this window.
 const clientIdleTimeout = 35 * time.Second
 
 // livenessConn refreshes a read deadline before every Read once active is set
 // (i.e. after the TLS handshake, where the fixed handshake deadline applies).
 // If a Read hits that deadline, smux v1.5.63 only stops its recvLoop without
 // closing the Session, so onDead is invoked to close the session explicitly
-// and let maintain() reconnect.
+// and let the slot rebuild it.
 type livenessConn struct {
 	net.Conn
 	timeout time.Duration
@@ -245,22 +207,22 @@ func (c *livenessConn) Read(p []byte) (int, error) {
 
 // dialOnce performs FakeTCP handshake -> KCP session -> TLS 1.3 handshake ->
 // smux client session. The returned cleanup closes all layers.
-func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
+func (c *Client) dialOnce(ctx context.Context) (*dialedSession, error) {
 	raddr, err := net.ResolveUDPAddr("udp", c.cfg.Server)
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolve %s: %w", c.cfg.Server, err)
+		return nil, fmt.Errorf("resolve %s: %w", c.cfg.Server, err)
 	}
 	pc, err := faketcp.DialWithOptions(raddr, faketcp.Options{
 		SynAuth:       c.synAuth,
 		VerifyPayload: c.verifyIn,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	ks, err := kcp.NewConn2(raddr, c.block, c.cfg.FECData, c.cfg.FECParity, pc)
 	if err != nil {
 		_ = pc.Close()
-		return nil, nil, fmt.Errorf("kcp session: %w", err)
+		return nil, fmt.Errorf("kcp session: %w", err)
 	}
 	configureKCP(ks, c.cfg.MTU, c.cfg.KCPSendWindow, c.cfg.KCPRecvWindow)
 
@@ -276,7 +238,7 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = ks.Close()
 		_ = pc.Close()
-		return nil, nil, fmt.Errorf("TLS handshake: %w", err)
+		return nil, fmt.Errorf("TLS handshake: %w", err)
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	lc.active.Store(true)
@@ -286,19 +248,20 @@ func (c *Client) dialOnce(ctx context.Context) (*smux.Session, func(), error) {
 		_ = tlsConn.Close()
 		_ = ks.Close()
 		_ = pc.Close()
-		return nil, nil, fmt.Errorf("smux client: %w", err)
+		return nil, fmt.Errorf("smux client: %w", err)
 	}
 	closeSm := func() { _ = sm.Close() }
 	lc.onDead.Store(&closeSm)
-	c.setCurrent(pc, ks)
+	var once sync.Once
 	cleanup := func() {
-		c.setCurrent(nil, nil)
-		_ = sm.Close()
-		_ = tlsConn.Close()
-		_ = ks.Close()
-		_ = pc.Close()
+		once.Do(func() {
+			_ = sm.Close()
+			_ = tlsConn.Close()
+			_ = ks.Close()
+			_ = pc.Close()
+		})
 	}
-	return sm, cleanup, nil
+	return &dialedSession{sm: sm, ks: ks, pc: pc, cleanup: cleanup}, nil
 }
 
 // bufferedConn lets Relay read bytes that were already buffered by bufio.
@@ -377,35 +340,104 @@ func (c *Client) serveSocks(local net.Conn) {
 		return
 	}
 
-	sm := c.getSession()
-	if sm == nil || sm.IsClosed() {
-		writeSocksReply(local, 0x01) // general failure: tunnel not connected yet
-		return
+	var (
+		cs      *clientSession
+		ps      *progressStream
+		rep     [1]byte
+		lastErr error
+		lastStg string
+	)
+	cleanupAttempt := func() {
+		if ps == nil {
+			return
+		}
+		id := ps.ID()
+		_ = ps.SetDeadline(time.Time{})
+		_ = ps.Close()
+		cs.active.Add(-1)
+		c.rebalanceSendWindows()
+		cs.cancelStream(id)
+		ps = nil
 	}
-	stream, err := sm.OpenStream()
-	if err != nil {
-		writeSocksReply(local, 0x01)
-		return
-	}
-	defer stream.Close()
+	defer func() {
+		if ps != nil {
+			cleanupAttempt()
+		}
+	}()
 
-	_ = stream.SetDeadline(time.Now().Add(15 * time.Second))
-	if err := WriteRequest(stream, atyp, addr, port); err != nil {
-		writeSocksReply(local, 0x01)
+	// A session can be a zombie for up to its liveness timeout after a server
+	// restart. Retry stream setup on another session instead of failing the
+	// whole SOCKS request on the first timeout.
+	budget := time.Now().Add(15 * time.Second)
+	for attempt := 0; attempt < 3 && ps == nil; attempt++ {
+		var stream *smux.Stream
+		var err error
+		cs, stream, err = c.openPoolStream()
+		if err != nil {
+			lastErr, lastStg = err, "no session"
+			cs = nil
+			break
+		}
+		ps = &progressStream{Stream: stream, cs: cs}
+		attemptDeadline := time.Now().Add(4 * time.Second)
+		if attemptDeadline.After(budget) {
+			attemptDeadline = budget
+		}
+		_ = ps.SetDeadline(attemptDeadline)
+		stage := "write request"
+		err = WriteRequest(ps, atyp, addr, port)
+		if err == nil {
+			stage = "read reply"
+			_, err = io.ReadFull(ps, rep[:])
+		}
+		if err == nil {
+			lastStg = ""
+			break
+		}
+		lastErr, lastStg = err, stage
+		c.handleSetupError(cs, stage, err)
+		cleanupAttempt()
+		cs = nil
+		if time.Now().After(budget) {
+			break
+		}
+	}
+	if ps == nil {
+		if lastStg == "no session" {
+			c.logger.Printf("socks: no healthy tunnel session: %v", lastErr)
+			writeSocksReply(local, 0x01) // general failure: tunnel not connected yet
+		} else {
+			writeSocksReply(local, 0x05) // stream setup failed on all tried sessions
+		}
 		return
 	}
-	var rep [1]byte
-	if _, err := io.ReadFull(stream, rep[:]); err != nil || rep[0] != ReplyOK {
-		writeSocksReply(local, 0x05) // connection refused by the far end
+	if rep[0] != ReplyOK {
+		writeSocksReply(local, 0x05) // target refused by server, session is healthy
 		return
 	}
-	_ = stream.SetDeadline(time.Time{})
+	cs.touch()
+	_ = ps.SetDeadline(time.Time{})
 	if err := writeSocksReply(local, 0x00); err != nil {
 		return
 	}
 
 	_ = local.SetDeadline(time.Time{})
-	Relay(&bufferedConn{Conn: local, r: br}, stream)
+	Relay(&bufferedConn{Conn: local, r: br}, ps)
+}
+
+// handleSetupError records diagnostics when stream setup times out and marks
+// the session unhealthy so it is no longer assigned new streams.
+func (c *Client) handleSetupError(cs *clientSession, stage string, err error) {
+	var ne net.Error
+	timeout := errors.As(err, &ne) && ne.Timeout()
+	reason := fmt.Sprintf("stream setup %s failed: %v", stage, err)
+	c.logger.Printf("session[%d] %s (timeout=%t)", cs.id, reason, timeout)
+	if timeout {
+		c.dumpDiagnostics(fmt.Sprintf("session[%d] %s", cs.id, reason))
+		cs.markUnhealthy(reason)
+	} else if cs.d.sm.IsClosed() {
+		cs.markUnhealthy(reason)
+	}
 }
 
 func writeSocksReply(w io.Writer, code byte) error {

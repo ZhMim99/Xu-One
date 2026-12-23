@@ -34,6 +34,7 @@ func run() int {
 	kcpSendWindow := flag.Int("kcp-send-window", tunnel.DefaultKCPSendWindow, "KCP send window in segments written to both ends (bounds sender backlog)")
 	kcpRecvWindow := flag.Int("kcp-recv-window", tunnel.DefaultKCPRecvWindow, "KCP receive window in segments written to both ends")
 	txRate := flag.Int("tx-rate-kbps", 0, "server->client pacing in kbit/s written to the server config (0 = unlimited)")
+	sessionPool := flag.Int("session-pool", tunnel.DefaultSessionPool, "client session pool size written into the client bundle (1..8)")
 	force := flag.Bool("force", false, "regenerate certificates even if they already exist")
 	pskFlag := flag.String("psk", "", "base64 32-byte pre-shared key for KCP AEAD + SYN pre-auth (default: keep the existing psk in <dir>/config.json, otherwise generate a new one)")
 	flag.Parse()
@@ -146,20 +147,20 @@ func run() int {
 	}
 
 	sc := tunnel.ServerConfig{
-		Listen:      listenIP,
-		Port:        *port,
-		CertFile:    serverCert,
-		KeyFile:     serverKey,
-		ClientPin:   clientPin,
-		MTU:         *mtu,
-		MaxSessions: *maxSessions,
-		FECData:     *fecData,
-		FECParity:   *fecParity,
+		Listen:        listenIP,
+		Port:          *port,
+		CertFile:      serverCert,
+		KeyFile:       serverKey,
+		ClientPin:     clientPin,
+		MTU:           *mtu,
+		MaxSessions:   *maxSessions,
+		FECData:       *fecData,
+		FECParity:     *fecParity,
 		KCPWindow:     *kcpWindow,
 		KCPSendWindow: *kcpSendWindow,
 		KCPRecvWindow: *kcpRecvWindow,
 		TxRateKBps:    *txRate,
-		PSK:         psk,
+		PSK:           psk,
 	}
 	if err := sc.Normalize(); err != nil {
 		fmt.Fprintf(os.Stderr, "server config: %v\n", err)
@@ -176,21 +177,22 @@ func run() int {
 	}
 
 	cc := tunnel.ClientConfig{
-		Server:      net.JoinHostPort(listenIP, strconv.Itoa(*port)),
-		CertPin:     serverPin,
-		ClientCert:  string(clientCertPEM),
-		ClientKey:   string(clientKeyPEM),
-		SocksListen: *socks,
-		MTU:         *mtu,
-		FECData:     *fecData,
-		FECParity:   *fecParity,
+		Server:        net.JoinHostPort(listenIP, strconv.Itoa(*port)),
+		CertPin:       serverPin,
+		ClientCert:    string(clientCertPEM),
+		ClientKey:     string(clientKeyPEM),
+		SocksListen:   *socks,
+		MTU:           *mtu,
+		FECData:       *fecData,
+		FECParity:     *fecParity,
 		KCPWindow:     *kcpWindow,
 		KCPSendWindow: *kcpSendWindow,
 		KCPRecvWindow: *kcpRecvWindow,
 		// Client->server pacing is left unlimited by default; the server-side
 		// tx_rate_kbps (downlink) is the one that matters for browsing/video.
-		TxRateKBps: 0,
-		PSK:        psk,
+		TxRateKBps:  0,
+		SessionPool: *sessionPool,
+		PSK:         psk,
 	}
 	if err := cc.Normalize(); err != nil {
 		fmt.Fprintf(os.Stderr, "client config: %v\n", err)
@@ -211,6 +213,7 @@ func run() int {
 	fmt.Printf("fec=%d/%d\n", sc.FECData, sc.FECParity)
 	fmt.Printf("kcp_window=%d kcp_send_window=%d kcp_recv_window=%d\n", sc.KCPWindow, sc.KCPSendWindow, sc.KCPRecvWindow)
 	fmt.Printf("tx_rate_kbps=%d\n", sc.TxRateKBps)
+	fmt.Printf("session_pool=%d\n", cc.SessionPool)
 	fmt.Printf("psk_configured=true (in config.json and bundle; keep it secret)\n")
 	fmt.Printf("server_cert_pin=%s\n", serverPin)
 	fmt.Printf("client_cert_pin=%s\n", clientPin)

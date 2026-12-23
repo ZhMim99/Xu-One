@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strconv"
+	"sync/atomic"
+	"time"
 )
 
 // Address types used in the client->server request header. The numbering is
@@ -58,7 +61,15 @@ func ReadRequest(r io.Reader) (atyp byte, addr []byte, port uint16, err error) {
 	if _, err = io.ReadFull(r, one[:]); err != nil {
 		return 0, nil, 0, err
 	}
-	atyp = one[0]
+	addr, port, err = readRequestAfterATYP(r, one[0])
+	return one[0], addr, port, err
+}
+
+// readRequestAfterATYP reads the rest of a request header after the caller
+// has already consumed the ATYP byte (used by the server to distinguish
+// control streams, ATYP 0, from proxy requests).
+func readRequestAfterATYP(r io.Reader, atyp byte) (addr []byte, port uint16, err error) {
+	var one [1]byte
 	switch atyp {
 	case AtypIPv4:
 		addr = make([]byte, 4)
@@ -68,24 +79,24 @@ func ReadRequest(r io.Reader) (atyp byte, addr []byte, port uint16, err error) {
 		_, err = io.ReadFull(r, addr)
 	case AtypDomain:
 		if _, err = io.ReadFull(r, one[:]); err != nil {
-			return 0, nil, 0, err
+			return nil, 0, err
 		}
 		if one[0] == 0 {
-			return 0, nil, 0, errors.New("empty domain name")
+			return nil, 0, errors.New("empty domain name")
 		}
 		addr = make([]byte, int(one[0]))
 		_, err = io.ReadFull(r, addr)
 	default:
-		return 0, nil, 0, fmt.Errorf("unsupported address type %d", atyp)
+		return nil, 0, fmt.Errorf("unsupported address type %d", atyp)
 	}
 	if err != nil {
-		return 0, nil, 0, err
+		return nil, 0, err
 	}
 	var pb [2]byte
 	if _, err = io.ReadFull(r, pb[:]); err != nil {
-		return 0, nil, 0, err
+		return nil, 0, err
 	}
-	return atyp, addr, binary.BigEndian.Uint16(pb[:]), nil
+	return addr, binary.BigEndian.Uint16(pb[:]), nil
 }
 
 // HostPort formats a request address as "host:port" for net.Dial.
@@ -121,4 +132,82 @@ func Relay(a, b io.ReadWriteCloser) {
 	go cp(b, a)
 	<-done
 	<-done
+}
+
+// RelayHalfCloseIdle behaves like Relay (half-closing the destination when one
+// direction ends), but once the first direction has finished, if the remaining
+// direction moves no bytes for idle, both sides are closed to unblock it.
+// This prevents a cancelled download (client closes its smux stream while the
+// target keeps sending) from leaving a server-side target connection and
+// goroutines stuck on a blocked stream.Write forever. Normal half-close
+// request/response flows that finish within idle are unaffected.
+//
+// The boolean result reports a failed or short write into a (the caller passes
+// the smux stream as a). Such an error can leave a smux frame half-written on
+// the wire, which desynchronizes the whole smux session; callers must close the
+// session instead of trying to reuse it.
+func RelayHalfCloseIdle(a, b io.ReadWriteCloser, idle time.Duration) (fatalA bool) {
+	done := make(chan struct{}, 2)
+	var lastActivity atomic.Int64
+	var fatal atomic.Bool
+	lastActivity.Store(time.Now().UnixNano())
+	cp := func(dst, src io.ReadWriteCloser) {
+		buf := make([]byte, 32<<10)
+		for {
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				lastActivity.Store(time.Now().UnixNano())
+				wn, werr := dst.Write(buf[:n])
+				if werr == nil && wn != n {
+					werr = io.ErrShortWrite
+				}
+				if werr != nil {
+					if dst == a {
+						fatal.Store(true)
+						log.Printf("relay: write to smux stream failed (%d/%d bytes): %v; closing session to avoid partial frame", wn, n, werr)
+						_ = a.Close()
+						_ = b.Close()
+					}
+					break
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		if !fatal.Load() {
+			if cw, ok := dst.(closeWriter); ok {
+				_ = cw.CloseWrite()
+			} else {
+				_ = dst.Close()
+			}
+		}
+		done <- struct{}{}
+	}
+	go cp(a, b)
+	go cp(b, a)
+	<-done // first direction ended; the other may still be half-open
+
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
+	last := lastActivity.Load()
+	for {
+		select {
+		case <-done:
+			return fatal.Load()
+		case <-timer.C:
+			now := lastActivity.Load()
+			if now != last {
+				last = now
+				timer.Reset(idle)
+				continue
+			}
+			// No bytes moved for idle after the first half closed: give up and
+			// close both sides to unblock the remaining copy goroutine.
+			_ = a.Close()
+			_ = b.Close()
+			<-done
+			return fatal.Load()
+		}
+	}
 }
