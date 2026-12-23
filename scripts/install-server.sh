@@ -95,8 +95,9 @@ esac
 
 if [ -z "$BINARY_DIR" ] && [ "$VERSION" = "latest" ]; then
   command -v curl >/dev/null 2>&1 || die "curl is required to download releases (or pass --binary-dir)"
-  VERSION="$(curl -fsSL -o /dev/null -w '%{redirect_url}' "https://github.com/${REPO}/releases/latest" | sed -n 's#.*/tag/##p')"
-  [ -n "$VERSION" ] || die "could not resolve the latest release of ${REPO}"
+  # NOTE: no -L here: with -L curl follows the redirect and %{redirect_url} becomes empty.
+  VERSION="$(curl -fsS --connect-timeout 20 -o /dev/null -w '%{redirect_url}' "https://github.com/${REPO}/releases/latest" | sed -n 's#.*/tag/##p')"
+  [ -n "$VERSION" ] || die "could not resolve the latest release of ${REPO} (pass --version vX.Y.Z explicitly, or use --binary-dir)"
 fi
 log "architecture=${ARCH} version=${VERSION}"
 
