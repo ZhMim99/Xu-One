@@ -135,6 +135,9 @@ if (Test-Path -LiteralPath $regPath) {
 $nodes = @($nodes | Where-Object { $_ -and $_.name -ne $Name })
 $nodes += [pscustomobject]@{ name = $Name; socks_port = $SocksPort; install_dir = $InstallDir; task_name = $TaskName; server = [string]$cfg.server }
 [IO.File]::WriteAllText($regPath, ($nodes | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+# per-node metadata so upgrade/repair can discover this node even if nodes.json is lost
+$nodeMeta = [pscustomobject]@{ name = $Name; socks_port = $SocksPort; install_dir = $InstallDir; task_name = $TaskName; server = [string]$cfg.server }
+[IO.File]::WriteAllText((Join-Path $InstallDir "node.json"), ($nodeMeta | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
 
 # rebuild the FlClash profile with every node: primary "Xu-One" + registered nodes
 $primaryCfgPath = Join-Path $PrimaryDir "config.json"

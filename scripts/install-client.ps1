@@ -218,38 +218,54 @@ if ([string]::IsNullOrWhiteSpace($socks)) { $socks = "127.0.0.1:1080" }
 $socksHost = ($socks -split ":")[0]
 $socksPort = [int](($socks -split ":")[-1])
 $clashPath = Join-Path $InstallDir "xu-one-clash.yaml"
-$yaml = @"
-# Xu-One local SOCKS5 node for FlClash / Mihomo / Clash.Meta
-# FlClash: 配置(Profiles) -> 添加/导入 -> 从本地文件导入 -> 选 xu-one-clash.yaml -> 启用
-mixed-port: 7890
-allow-lan: false
-mode: rule
-log-level: info
-ipv6: true
-proxies:
-  - name: "Xu-One"
-    type: socks5
-    server: $socksHost
-    port: $socksPort
-    udp: false
-proxy-groups:
-  - name: "Proxy"
-    type: select
-    proxies:
-      - "Xu-One"
-      - "DIRECT"
-rules:
-  - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
-  - "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
-  - "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
-  - "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"
-  - "IP-CIDR6,::1/128,DIRECT,no-resolve"
-  - "IP-CIDR6,fc00::/7,DIRECT,no-resolve"
-  - "IP-CIDR6,fe80::/10,DIRECT,no-resolve"
-  - "MATCH,Proxy"
-"@
-[IO.File]::WriteAllText($clashPath, ($yaml -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
-Write-Info "已生成 FlClash 配置: $clashPath"
+# keep extra nodes registered in nodes.json when regenerating the profile
+$profileNodes = New-Object System.Collections.ArrayList
+[void]$profileNodes.Add([pscustomobject]@{ name = "Xu-One"; host = $socksHost; port = $socksPort })
+$nodesReg = Join-Path $InstallDir "nodes.json"
+if (Test-Path -LiteralPath $nodesReg) {
+  try {
+    $regList = @(Get-Content -LiteralPath $nodesReg -Raw -Encoding UTF8 | ConvertFrom-Json | Where-Object { $_ -and $_.name -and $_.socks_port })
+    foreach ($rn in $regList) {
+      $rnName = [string]$rn.name
+      if ($rnName -eq "Xu-One") { continue }
+      if ($profileNodes | Where-Object { $_.name -eq $rnName }) { continue }
+      [void]$profileNodes.Add([pscustomobject]@{ name = $rnName; host = "127.0.0.1"; port = [int]$rn.socks_port })
+    }
+  } catch { }
+}
+$sb = New-Object Text.StringBuilder
+[void]$sb.AppendLine("# Xu-One local SOCKS5 nodes for FlClash / Mihomo / Clash.Meta")
+[void]$sb.AppendLine("# FlClash: 配置(Profiles) -> 添加/导入 -> 从本地文件导入 -> 选 xu-one-clash.yaml -> 启用")
+[void]$sb.AppendLine("mixed-port: 7890")
+[void]$sb.AppendLine("allow-lan: false")
+[void]$sb.AppendLine("mode: rule")
+[void]$sb.AppendLine("log-level: info")
+[void]$sb.AppendLine("ipv6: true")
+[void]$sb.AppendLine("proxies:")
+foreach ($pn in $profileNodes) {
+  [void]$sb.AppendLine("  - name: `"$($pn.name)`"")
+  [void]$sb.AppendLine("    type: socks5")
+  [void]$sb.AppendLine("    server: $($pn.host)")
+  [void]$sb.AppendLine("    port: $($pn.port)")
+  [void]$sb.AppendLine("    udp: false")
+}
+[void]$sb.AppendLine("proxy-groups:")
+[void]$sb.AppendLine("  - name: `"Proxy`"")
+[void]$sb.AppendLine("    type: select")
+[void]$sb.AppendLine("    proxies:")
+foreach ($pn in $profileNodes) { [void]$sb.AppendLine("      - `"$($pn.name)`"") }
+[void]$sb.AppendLine("      - `"DIRECT`"")
+[void]$sb.AppendLine("rules:")
+[void]$sb.AppendLine("  - `"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve`"")
+[void]$sb.AppendLine("  - `"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve`"")
+[void]$sb.AppendLine("  - `"IP-CIDR,172.16.0.0/12,DIRECT,no-resolve`"")
+[void]$sb.AppendLine("  - `"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve`"")
+[void]$sb.AppendLine("  - `"IP-CIDR6,::1/128,DIRECT,no-resolve`"")
+[void]$sb.AppendLine("  - `"IP-CIDR6,fc00::/7,DIRECT,no-resolve`"")
+[void]$sb.AppendLine("  - `"IP-CIDR6,fe80::/10,DIRECT,no-resolve`"")
+[void]$sb.AppendLine("  - `"MATCH,Proxy`"")
+[IO.File]::WriteAllText($clashPath, ($sb.ToString() -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
+Write-Info "已生成 FlClash 配置: $clashPath (节点: $(($profileNodes | ForEach-Object { $_.name }) -join ', '))"
 
 # ---------------------------------------------------------------------------
 # direct route to the server (so TUN proxies do not loop the tunnel)
