@@ -47,9 +47,16 @@ if [ -z "$INSTALLER" ]; then
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die "curl or wget is required"
   INSTALLER="$WORK/install-server.sh"
   url="${BASE_URL}/install-server.sh?ts=$(date +%s)"
-  log "downloading ${BASE_URL}/install-server.sh"
+  api="https://api.github.com/repos/${REPO}/contents/scripts/install-server.sh?ref=${BRANCH}&ts=$(date +%s)"
+  log "downloading scripts/install-server.sh"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --connect-timeout 20 -o "$INSTALLER" "$url" || die "download failed: $url"
+    # GitHub API raw first: raw.githubusercontent.com can be stale for a few
+    # minutes right after a push; fall back to raw CDN if the API is rate-limited.
+    if curl -fsSL --retry 2 --connect-timeout 20 -H "Accept: application/vnd.github.raw" -H "Cache-Control: no-cache" -o "$INSTALLER" "$api" 2>/dev/null && head -n 1 "$INSTALLER" | grep -q '^#!'; then
+      :
+    else
+      curl -fsSL --retry 3 --connect-timeout 20 -o "$INSTALLER" "$url" || die "download failed: $url"
+    fi
   else
     wget -q -O "$INSTALLER" "$url" || die "download failed: $url"
   fi
