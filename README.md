@@ -163,6 +163,17 @@ bash /tmp/install-server.sh --listen <SERVER_IPV6> --port 4000
 
 不传 `--listen` 时自动挑选第一个全局单播地址（优先 IPv6）。首次安装会：安装二进制到 `/usr/local/bin`，在 `/etc/xu-one/` 生成证书/配置/bundle，注册 `xu-one-firewall.service`（iptables/ip6tables 丢弃内核在 4000 端口发出的 RST）与 `xu-one.service`，并打印 Windows 一键安装命令。
 
+**最简一键（自动选最新版 + 自动探测监听 IP）：**
+
+```bash
+# Debian，root（或 sudo）
+curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/onekey-server.sh -o /tmp/onekey-server.sh
+sudo bash /tmp/onekey-server.sh                 # 等价于 latest + 自动 listen，其余参数透传
+# 或直接：curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/onekey-server.sh | sudo bash
+```
+
+脚本会下载并执行 `install-server.sh`，完成后打印 BUNDLE 和 Windows `onekey-windows.bat` 的使用提示；`--bundle` 只重印 BUNDLE，`--uninstall [--purge]` 卸载。所有 `install-server.sh` 参数（`--listen`、`--port`、`--binary-dir`、`--no-firewall`、`--rotate-keys`）都可直接透传。
+
 ### 6.2 离线安装（服务器只能 IPv6 / GitHub 不可达时）
 
 ```powershell
@@ -207,6 +218,8 @@ bash /tmp/install-server.sh --uninstall --purge    # 连同 /etc/xu-one（私钥
 ---
 
 ## 7. Windows 客户端一键安装（管理员 PowerShell）
+
+**最简一键 bat（推荐）：** 下载 `onekey-windows.bat`（`https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/onekey-windows.bat`，右键另存为），把服务器输出的 BUNDLE 复制到剪贴板（或把 `bundle.txt` 放在 bat 同目录，或运行后粘贴），双击运行（自动请求管理员权限）。它会自动下载 `onekey-windows.ps1` + `install-client.ps1` 并完成主节点安装；若本机已有指向另一台服务器的主节点，会询问是否作为附加节点（1081/1082…）通过 `add-node.ps1` 安装，并更新 FlClash 配置。
 
 ```powershell
 # Windows，管理员 PowerShell

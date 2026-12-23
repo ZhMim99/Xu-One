@@ -78,6 +78,8 @@ jobs:
           cp scripts/README-client.txt dist/pkg/README-client.txt
           cp scripts/install-client.ps1 dist/pkg/install-client.ps1
           cp scripts/add-node.ps1 dist/pkg/add-node.ps1
+          cp scripts/onekey-windows.ps1 dist/pkg/onekey-windows.ps1
+          cp scripts/onekey-windows.bat dist/pkg/onekey-windows.bat
           (cd dist/pkg && zip -q -r ../XuOne-client-windows-amd64.zip .)
           ls -l dist
       - uses: actions/upload-artifact@v4

@@ -261,8 +261,9 @@ irm https://raw.githubusercontent.com/${REPO}/main/scripts/install-client.ps1 -O
 powershell -NoProfile -ExecutionPolicy Bypass -File \$env:TEMP\\install-client.ps1 -Bundle "$BUNDLE"
 
 --- cloud firewall ---
-Make sure TCP port $PORT is allowed inbound from the internet
-(the raw socket does not show up in "ss -ltn"; that is expected).
+Make sure TCP port $PORT inbound is allowed from the internet (the raw socket
+does not show up in "ss -ltn"; that is expected). Also allow UDP port $PORT
+if your provider filters UDP by default (Xu-One sends over raw TCP, not UDP).
 
 --- undo ---
 bash install-server.sh --uninstall           # stop service, remove units, rules, binaries, keep $CONF_DIR
