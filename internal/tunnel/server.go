@@ -68,7 +68,7 @@ type Server struct {
 	block    kcp.BlockCrypt
 	synAuth  *synAuth
 	verifyIn func([]byte) bool // authenticates inbound (client->server) KCP payloads
-	txBudget *serverWindowBudget
+	limiters *clientRateLimiters
 
 	// AllowLocalTargets allows dialing loopback/private/link-local targets.
 	// It exists only for tests; never enable it on a real server.
@@ -115,7 +115,7 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 		block:    block,
 		synAuth:  synAuth,
 		verifyIn: verifyIn,
-		txBudget: newServerWindowBudget(cfg.KCPSendWindow, cfg.KCPRecvWindow),
+		limiters: newClientRateLimiters(txBytesPerSec(cfg.TxRateKBps)),
 	}, nil
 }
 
@@ -129,11 +129,17 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		ip = auto
 	}
-	pc, err := faketcp.ListenWithOptions(ip, s.cfg.Port, faketcp.Options{
+	opts := faketcp.Options{
 		SynAuth:          s.synAuth,
 		VerifyPayload:    s.verifyIn,
 		ReplayProtection: true,
-	})
+	}
+	// One shared token bucket per client key (IP or IPv6 /64), limiting the
+	// aggregate FakeTCP wire rate of all sessions for that client.
+	if s.limiters != nil {
+		opts.SendLimiterFor = s.limiters.forAddr
+	}
+	pc, err := faketcp.ListenWithOptions(ip, s.cfg.Port, opts)
 	if err != nil {
 		return err
 	}
@@ -200,16 +206,20 @@ func (s *Server) statsLoop(ctx context.Context, pc *faketcp.PacketConn) {
 }
 
 func (s *Server) handleSession(kc *kcp.UDPSession) {
+	// Register this session with its client's shared rate-limit bucket for
+	// the lifetime of the session.
+	limiterKey := s.limiters.acquire(kc.RemoteAddr())
+	defer s.limiters.release(limiterKey)
+
 	configureKCP(kc, s.cfg.MTU, s.cfg.KCPSendWindow, s.cfg.KCPRecvWindow)
 	defer s.slots.release(kc)
 	defer kc.Close()
 	remote := kc.RemoteAddr().String()
 
-	// Pace before KCP (not in FakeTCP WriteTo); see pacedConn.
-	var transport net.Conn = kc
-	if rate := txBytesPerSec(s.cfg.TxRateKBps); rate > 0 {
-		transport = newPacedConn(kc, rate, kcpWireFactor(s.cfg.MTU, s.cfg.FECData, s.cfg.FECParity))
-	}
+	// Outgoing FakeTCP segments are paced per client inside the shared
+	// token bucket; TLS writes are split into <= MSS chunks so each session's
+	// local KCP pending queue stays bounded by kcp_send_window.
+	transport := newBoundedWriteConn(kc, s.cfg.MTU)
 	tlsConn := tls.Server(transport, s.tlsConf)
 	_ = tlsConn.SetDeadline(time.Now().Add(authTimeout))
 	if err := tlsConn.Handshake(); err != nil {
@@ -218,8 +228,7 @@ func (s *Server) handleSession(kc *kcp.UDPSession) {
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	s.slots.markAuthenticated(kc)
-	budgetSession := s.txBudget.register(kc)
-	defer s.txBudget.unregister(budgetSession)
+	sessionState := newServerSessionState()
 
 	sm, err := smux.Server(tlsConn, newSmuxConfig())
 	if err != nil {
@@ -235,11 +244,11 @@ func (s *Server) handleSession(kc *kcp.UDPSession) {
 		if err != nil {
 			return
 		}
-		go s.handleStream(sm, stream, remote, budgetSession)
+		go s.handleStream(sm, stream, remote, sessionState)
 	}
 }
 
-func (s *Server) handleStream(sess *smux.Session, stream *smux.Stream, session string, budgetSession *budgetSession) {
+func (s *Server) handleStream(sess *smux.Session, stream *smux.Stream, session string, sessionState *serverSessionState) {
 	defer stream.Close()
 
 	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
@@ -253,12 +262,9 @@ func (s *Server) handleStream(sess *smux.Session, stream *smux.Stream, session s
 		// cancel. It carries no target traffic and is not counted as an active
 		// budget stream.
 		_ = stream.SetReadDeadline(time.Time{})
-		s.handleControlStream(stream, budgetSession)
+		s.handleControlStream(stream, sessionState)
 		return
 	}
-	s.txBudget.addActive(budgetSession, 1)
-	defer s.txBudget.addActive(budgetSession, -1)
-
 	atyp := first[0]
 	addr, port, err := readRequestAfterATYP(stream, atyp)
 	if err != nil {
@@ -279,8 +285,8 @@ func (s *Server) handleStream(sess *smux.Session, stream *smux.Stream, session s
 		_ = conn.Close()
 		_ = stream.Close()
 	}
-	budgetSession.addCancel(streamID, cancelFn)
-	defer budgetSession.removeCancel(streamID)
+	sessionState.addCancel(streamID, cancelFn)
+	defer sessionState.removeCancel(streamID)
 	if n, err := stream.Write([]byte{ReplyOK}); err != nil {
 		_ = conn.Close()
 		if n > 0 || !isBenignClosedStreamError(err) {
@@ -301,14 +307,14 @@ func (s *Server) handleStream(sess *smux.Session, stream *smux.Stream, session s
 // client over a session's control stream and closes the corresponding target
 // connection immediately. This prevents a cancelled bulk download from
 // continuing to feed stale bytes into the smux/KCP queue ahead of new streams.
-func (s *Server) handleControlStream(stream *smux.Stream, budgetSession *budgetSession) {
+func (s *Server) handleControlStream(stream *smux.Stream, sessionState *serverSessionState) {
 	defer stream.Close()
 	var buf [4]byte
 	for {
 		if _, err := io.ReadFull(stream, buf[:]); err != nil {
 			return
 		}
-		budgetSession.cancel(binary.BigEndian.Uint32(buf[:]))
+		sessionState.cancel(binary.BigEndian.Uint32(buf[:]))
 	}
 }
 

@@ -29,7 +29,8 @@ type Client struct {
 	logger   *log.Logger
 	block    kcp.BlockCrypt
 	synAuth  *synAuth
-	verifyIn func([]byte) bool // authenticates inbound (server->client) KCP payloads
+	verifyIn func([]byte) bool    // authenticates inbound (server->client) KCP payloads
+	limiter  *faketcp.RateLimiter // shared by every session in this client's pool
 
 	slots     []*sessionSlot
 	assignSeq atomic.Uint64
@@ -64,7 +65,16 @@ func NewClient(cfg ClientConfig, logger *log.Logger) (*Client, error) {
 	for i := range slots {
 		slots[i] = &sessionSlot{id: i}
 	}
-	return &Client{cfg: cfg, tlsConf: tlsConf, logger: logger, block: block, synAuth: synAuth, verifyIn: verifyIn, slots: slots}, nil
+	return &Client{
+		cfg:      cfg,
+		tlsConf:  tlsConf,
+		logger:   logger,
+		block:    block,
+		synAuth:  synAuth,
+		verifyIn: verifyIn,
+		limiter:  faketcp.NewRateLimiter(txBytesPerSec(cfg.TxRateKBps)),
+		slots:    slots,
+	}, nil
 }
 
 // Run starts the SOCKS5 listener and keeps the tunnel pool connected until
@@ -215,6 +225,7 @@ func (c *Client) dialOnce(ctx context.Context) (*dialedSession, error) {
 	pc, err := faketcp.DialWithOptions(raddr, faketcp.Options{
 		SynAuth:       c.synAuth,
 		VerifyPayload: c.verifyIn,
+		SendLimiter:   c.limiter,
 	})
 	if err != nil {
 		return nil, err
@@ -226,12 +237,11 @@ func (c *Client) dialOnce(ctx context.Context) (*dialedSession, error) {
 	}
 	configureKCP(ks, c.cfg.MTU, c.cfg.KCPSendWindow, c.cfg.KCPRecvWindow)
 
-	// Pace before KCP (not in FakeTCP WriteTo) so kcp-go's post-processing
-	// goroutine never blocks on the rate schedule; see pacedConn.
-	var transport net.Conn = ks
-	if rate := txBytesPerSec(c.cfg.TxRateKBps); rate > 0 {
-		transport = newPacedConn(ks, rate, kcpWireFactor(c.cfg.MTU, c.cfg.FECData, c.cfg.FECParity))
-	}
+	// Every outgoing segment (data, FEC parity, retransmissions) is charged
+	// to the client-wide shared token bucket inside FakeTCP's asynchronous
+	// pacing queue; TLS writes are split into <= MSS chunks so each session's
+	// local KCP queue stays bounded by kcp_send_window.
+	transport := newBoundedWriteConn(ks, c.cfg.MTU)
 	lc := &livenessConn{Conn: transport, timeout: clientIdleTimeout}
 	tlsConn := tls.Client(lc, c.tlsConf)
 	_ = tlsConn.SetDeadline(time.Now().Add(authTimeout))
@@ -355,7 +365,6 @@ func (c *Client) serveSocks(local net.Conn) {
 		_ = ps.SetDeadline(time.Time{})
 		_ = ps.Close()
 		cs.active.Add(-1)
-		c.rebalanceSendWindows()
 		cs.cancelStream(id)
 		ps = nil
 	}

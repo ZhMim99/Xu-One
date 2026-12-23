@@ -1,60 +1,102 @@
 package faketcp
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
 
-// TestSendPacerSpacing checks that sendPacer spreads bytes evenly at the
-// configured rate: the first segment goes out immediately, the following ones
-// are delayed by size/rate.
-func TestSendPacerSpacing(t *testing.T) {
-	var p sendPacer
-	p.rate = 10000 // 10 000 B/s: a 100 byte segment takes 10ms
-
+// TestRateLimiterPacing checks the shared token bucket paces bytes at the
+// configured rate: the initial burst is at most 5 ms worth of wire bytes, then
+// each additional byte waits for its slot.
+func TestRateLimiterPacing(t *testing.T) {
+	lim := NewRateLimiter(10000) // 10 000 B/s, burst = 50 bytes (5 ms)
 	start := time.Now()
 	for i := 0; i < 5; i++ {
-		p.wait(100)
+		lim.Wait(100)
 	}
 	elapsed := time.Since(start)
-	// 5 x 100 bytes at 10 000 B/s: first is immediate, the other four wait
-	// ~10ms each -> expect ~40ms. Keep generous bounds for loaded CI machines.
-	if elapsed < 30*time.Millisecond {
-		t.Fatalf("pacer too fast: 500 bytes at 10kB/s took %v, want >= 30ms", elapsed)
+	// 500 bytes at 10 000 B/s: 50 B initial burst, remaining 450 B = 45 ms.
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("limiter too fast: 500 bytes at 10kB/s took %v, want >= 35ms", elapsed)
 	}
 	if elapsed > 2*time.Second {
-		t.Fatalf("pacer too slow: took %v", elapsed)
+		t.Fatalf("limiter too slow: took %v", elapsed)
 	}
 }
 
-// TestSendPacerDisabled checks that a zero rate never blocks.
-func TestSendPacerDisabled(t *testing.T) {
-	var p sendPacer
+// TestRateLimiterDisabled checks that a nil / zero-rate limiter never blocks.
+func TestRateLimiterDisabled(t *testing.T) {
+	var nilLim *RateLimiter
+	if nilLim != nil {
+		t.Fatal("nil limiter")
+	}
 	start := time.Now()
 	for i := 0; i < 1000; i++ {
-		p.wait(1400)
+		nilLim.Wait(1400)
 	}
 	if d := time.Since(start); d > 200*time.Millisecond {
-		t.Fatalf("disabled pacer blocked for %v", d)
+		t.Fatalf("disabled limiter blocked for %v", d)
+	}
+}
+
+// TestRateLimiterSharedAcrossCallers checks two concurrent sessions sharing
+// one bucket cannot each spend the same burst/tokens: their combined wait must
+// cover the combined byte count at the configured rate.
+func TestRateLimiterSharedAcrossCallers(t *testing.T) {
+	lim := NewRateLimiter(20000) // 20 000 B/s, burst = 100 bytes
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// 2 x 400 bytes = 800 B; 100 B burst, remaining 700 B = 35 ms.
+			lim.Wait(400)
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	if elapsed < 25*time.Millisecond {
+		t.Fatalf("shared limiter too fast: 800 bytes at 20kB/s took %v, want >= 25ms", elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("shared limiter too slow: took %v", elapsed)
+	}
+}
+
+// TestRateLimiterBurstCapped checks a long idle period refills only up to the
+// 5 ms burst allowance, not the entire idle-period worth of tokens.
+func TestRateLimiterBurstCapped(t *testing.T) {
+	lim := NewRateLimiter(10000) // burst = 50 bytes
+	lim.Wait(500)                // ~45 ms
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	lim.Wait(500)
+	elapsed := time.Since(start)
+	// If idle tokens accumulated unbounded (1000 B), this would be instant.
+	// With a 50 B cap it takes another ~45 ms.
+	if elapsed < 30*time.Millisecond {
+		t.Fatalf("burst was not capped: second 500 B wait only took %v", elapsed)
 	}
 }
 
 // TestSetSendRateOnConn checks the PacketConn-level knob (0 disables, >0 sets
-// the rate) without touching the network backend.
+// the private rate limiter) without touching the network backend.
 func TestSetSendRateOnConn(t *testing.T) {
 	c := &PacketConn{}
 	c.SetSendRate(25000)
-	c.pacer.mu.Lock()
-	rate := c.pacer.rate
-	c.pacer.mu.Unlock()
-	if rate != 25000 {
-		t.Fatalf("rate = %v, want 25000", rate)
+	c.limiterMu.RLock()
+	lim := c.limiter
+	c.limiterMu.RUnlock()
+	if lim == nil || lim.rate != 25000 {
+		t.Fatalf("limiter = %v, want rate 25000", lim)
 	}
 	c.SetSendRate(0)
-	c.pacer.mu.Lock()
-	rate = c.pacer.rate
-	c.pacer.mu.Unlock()
-	if rate != 0 {
-		t.Fatalf("rate = %v after disable, want 0", rate)
+	c.limiterMu.RLock()
+	lim = c.limiter
+	c.limiterMu.RUnlock()
+	if lim != nil {
+		t.Fatal("limiter not cleared after disable")
 	}
 }

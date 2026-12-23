@@ -483,6 +483,19 @@ unshare -n sh -c '
 - 实测（AWS MY V6，真实线路 Windows → AWS，`kcp_send_window=1536`，Vultr 新加坡 100MB，5 轮）：单流中位 156.94Mbps；4 并发中位 161.11Mbps（102.7%）；8 并发中位 163.03Mbps（103.9%）；5 轮 65 次下载 0 中断。测试期间 speed.cloudflare.com 持续 429，改用 Vultr 目标。
 - netem（100Mbps/25ms/0.1%，默认 1024）：单流 55.6、4 并发 63.1（113.5%）、8 并发 70.9（127.4%），0 失败；120 秒连续拖动 54 轮 270 连接 0 失败，最大建立 361ms。安全回归与 Windows 全量测试通过。
 
+## 8.7 v0.3.5：删除窗口平分，客户端级共享令牌桶 + 每会话待发队列上限
+
+- 删除客户端/服务端按活跃会话数平分 `kcp_send_window` 的逻辑：空闲长连接不再占预算，每个会话始终使用配置的完整发送窗口。
+- 删除旧 `internal/tunnel/pacer.go`（KCP 前每会话独立限速，统计不到 FEC/重传）；改为在 FakeTCP 实际发送段上计费：客户端池内所有会话共享一个 `RateLimiter`；服务端按客户端（IPv4 地址 / IPv6 /64）共享一个带引用计数的令牌桶（`SendLimiterFor`）。计费包含 KCP/AEAD/FEC 头和 IP/TCP 头，`tx_rate_kbps` 手动设置总速率，突发上限 5 ms。
+- kcp-go v5.6.70 的 `UDPSession` 没有导出待发队列限制接口，`WriteBuffers` 只在写入前检查一次 `WaitSnd < snd_wnd`；新增 `boundedWriteConn` 把 TLS 写入切成 ≤ MSS 块（MTU 1200 → 1130B），使每会话 `WaitSnd` 精确不超过 `kcp_send_window`。
+- 新测试：`TestRateLimiter*`、`TestBoundedWriteConnSplitsToMSS`、`TestClientRateLimitersSharePerClient`、`TestIdleStreamsDoNotSlowSingleDownload`、`TestSharedServerRateLimit`。
+- 实测（AWS 隔离 netem，2026-12-23）：
+  - 100mbit/100ms RTT/0.1% 丢包、sendwin 1536、3 会话挂 6 条空闲连接时单流中位 36.77 Mbps vs 无空闲 38.01 Mbps（96.7%，≥90% 通过）。
+  - 100mbit/25ms/0.1%、sendwin 1024、3 轮：单流中位 43.04、4 并发 42.41（98.5%）、8 并发 61.70（143.3%），0 失败。
+  - 120 秒连续拖动：49 轮、245 条新连接、0 失败，最大建立 847ms，平均 398ms。
+  - 20 Mbps 手动限速（4 会话共享）：FakeTCP 载荷接收单流 18.13 Mbps / 4 并发 18.10 Mbps，未被放大到 4 倍；低速率下 KCP 会因限速队列产生部分伪重传，应用层有效吞吐约 8～10 Mbps，但线上总量受同一令牌桶约束。
+- Windows `go vet ./...`、`go test ./...` 与 Linux 安全回归（TunnelLoopback IPv4/IPv6、FloodLegitClientConnects、ReconnectAfterServerRestart、WrongPSK）均通过。
+
 ---
 
 ## 9. 常见错误排查

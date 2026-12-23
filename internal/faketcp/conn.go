@@ -83,6 +83,14 @@ type Options struct {
 	HalfOpenTimeout time.Duration
 	// PeerIdleTimeout overrides PeerIdleTimeout when > 0.
 	PeerIdleTimeout time.Duration
+	// SendLimiter, when non-nil, paces every outgoing data segment through
+	// this shared token bucket. All PacketConns given the same limiter share
+	// one rate budget (the client uses this for all sessions of the client).
+	SendLimiter *RateLimiter
+	// SendLimiterFor, when non-nil, selects the shared token bucket for a
+	// destination address (the server uses this to share one bucket across
+	// all sessions belonging to the same client).
+	SendLimiterFor func(addr net.Addr) *RateLimiter
 }
 
 var (
@@ -165,35 +173,6 @@ type StatsSnapshot struct {
 	RxReplay    uint64
 }
 
-// sendPacer spreads outgoing segments evenly in time (bytes per second).
-// A zero rate disables pacing. It is safe for concurrent use.
-type sendPacer struct {
-	mu   sync.Mutex
-	rate float64   // bytes per second; <= 0 means unlimited
-	next time.Time // earliest time the next byte may be sent
-}
-
-// wait blocks until sending n bytes fits the configured rate. The first
-// segment after idle passes immediately; following segments are spaced by
-// n/rate so bursts are smoothed out (no burst allowance beyond one segment).
-func (p *sendPacer) wait(n int) {
-	p.mu.Lock()
-	if p.rate <= 0 {
-		p.mu.Unlock()
-		return
-	}
-	now := time.Now()
-	if p.next.Before(now) {
-		p.next = now
-	}
-	d := p.next.Sub(now)
-	p.next = p.next.Add(time.Duration(float64(n) / p.rate * float64(time.Second)))
-	p.mu.Unlock()
-	if d > 0 {
-		time.Sleep(d)
-	}
-}
-
 // PacketConn is a fake TCP endpoint that implements net.PacketConn.
 type PacketConn struct {
 	tr     transport
@@ -206,14 +185,20 @@ type PacketConn struct {
 	mu     sync.Mutex // guards peers, closed; also serialises sends so seq order == wire order
 	peers  map[netip.AddrPort]*peer
 	closed bool
-	pacer  sendPacer
 
-	// Asynchronous pacing (used only when SetSendRate(>0) was called).
-	// WriteTo copies the payload into pqueue and returns immediately so the
-	// caller (kcp-go's postProcess goroutine) never blocks on the rate
-	// schedule; pacerLoop drains pqueue at the configured rate and performs
-	// the actual raw-socket sends. This keeps kcp-go's fixed-size output
-	// channel from overflowing and dropping segments under a configured rate.
+	// limiterMu guards limiter/limiterFor. limiter is a shared token bucket
+	// supplied via Options.SendLimiter or created by SetSendRate; limiterFor
+	// selects a per-destination bucket on a shared listener PacketConn.
+	limiterMu  sync.RWMutex
+	limiter    *RateLimiter
+	limiterFor func(net.Addr) *RateLimiter
+
+	// Asynchronous pacing (enabled when a limiter is configured). WriteTo
+	// copies the payload into pqueue and returns immediately so the caller
+	// (kcp-go's postProcess goroutine) never blocks on the rate schedule;
+	// pacerLoop charges the shared bucket and performs the raw-socket sends.
+	// This keeps kcp-go's fixed-size output channel from overflowing and
+	// dropping segments under a configured rate.
 	pacerOnce sync.Once
 	pqueue    chan pacedSegment
 
@@ -258,6 +243,15 @@ func newPacketConn(role int, tr transport, local *net.UDPAddr, remote netip.Addr
 		in:              make(chan datagram, inboxSize),
 		done:            make(chan struct{}),
 		rdlNotify:       make(chan struct{}),
+		limiter:         opts.SendLimiter,
+		limiterFor:      opts.SendLimiterFor,
+	}
+	if opts.SendLimiterFor != nil {
+		// Resolve it once at construction so pacing always checks the live map.
+		c.limiterFor = opts.SendLimiterFor
+	}
+	if c.limiter != nil || c.limiterFor != nil {
+		c.ensurePacer()
 	}
 	if opts.MaxPeers > 0 {
 		c.maxPeers = opts.MaxPeers
@@ -662,43 +656,71 @@ func (c *PacketConn) sweepOnce(now time.Time) {
 	}
 }
 
-// SetSendRate limits outgoing FakeTCP data segments to bytesPerSec payload
-// bytes per second, spread evenly over time (pacing) instead of bursts.
-// Each segment is charged len(payload)+40 bytes (approximate wire size).
-// 0 disables the limit. Handshake segments (SYN, SYN|ACK) are never paced.
+// SetSendRate limits outgoing FakeTCP data segments to bytesPerSec wire
+// bytes per second using a private shared token bucket (burst at most 5 ms).
+// Each segment is charged len(payload)+40/60 bytes (IPv4/IPv6 wire size).
+// 0 disables the private limit. Handshake segments (SYN, SYN|ACK) are never
+// paced. When a SendLimiter/SendLimiterFor bucket was supplied via Options,
+// it takes precedence for limiting; SetSendRate only adds/removes the
+// PacketConn's own bucket.
 func (c *PacketConn) SetSendRate(bytesPerSec int64) {
-	c.pacer.mu.Lock()
+	c.limiterMu.Lock()
 	if bytesPerSec <= 0 {
-		c.pacer.rate = 0
+		c.limiter = nil
 	} else {
-		c.pacer.rate = float64(bytesPerSec)
+		c.limiter = NewRateLimiter(bytesPerSec)
 	}
-	c.pacer.next = time.Time{}
-	c.pacer.mu.Unlock()
+	c.limiterMu.Unlock()
 	if bytesPerSec > 0 {
-		c.pacerOnce.Do(func() {
-			c.pqueue = make(chan pacedSegment, pacerQueueSize)
-			go c.pacerLoop()
-		})
+		c.ensurePacer()
 	}
 }
 
-// pacerRate returns the configured send rate in bytes/s (0 = unlimited).
-func (c *PacketConn) pacerRate() float64 {
-	c.pacer.mu.Lock()
-	r := c.pacer.rate
-	c.pacer.mu.Unlock()
-	return r
+// ensurePacer starts the asynchronous pacing queue once.
+func (c *PacketConn) ensurePacer() {
+	c.pacerOnce.Do(func() {
+		c.pqueue = make(chan pacedSegment, pacerQueueSize)
+		go c.pacerLoop()
+	})
 }
 
-// pacerLoop sends queued datagrams evenly spaced according to pacer.rate.
+// pacingEnabled reports whether WriteTo must enqueue instead of sending
+// synchronously.
+func (c *PacketConn) pacingEnabled() bool {
+	c.limiterMu.RLock()
+	enabled := c.limiter != nil || c.limiterFor != nil
+	c.limiterMu.RUnlock()
+	return enabled
+}
+
+// limiterForSeg returns the shared token bucket that governs a segment to ap.
+func (c *PacketConn) limiterForSeg(ap netip.AddrPort) *RateLimiter {
+	c.limiterMu.RLock()
+	defer c.limiterMu.RUnlock()
+	if c.limiter != nil {
+		return c.limiter
+	}
+	if c.limiterFor != nil {
+		return c.limiterFor(udpAddr(ap))
+	}
+	return nil
+}
+
+// pacerLoop drains the asynchronous send queue, charging the shared token
+// bucket before each actual raw-socket send.
 func (c *PacketConn) pacerLoop() {
 	for {
 		select {
 		case <-c.done:
 			return
 		case seg := <-c.pqueue:
-			c.pacer.wait(len(seg.data) + pacedOverhead)
+			if lim := c.limiterForSeg(seg.addr); lim != nil {
+				overhead := 40 // IPv4 IP+TCP headers
+				if seg.addr.Addr().Is6() {
+					overhead = 60 // IPv6 IP+TCP headers
+				}
+				lim.Wait(len(seg.data) + overhead)
+			}
 			c.sendPaced(seg)
 		}
 	}
@@ -740,7 +762,7 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if c.pacerRate() > 0 {
+	if c.pacingEnabled() {
 		buf := make([]byte, len(p))
 		copy(buf, p)
 		select {

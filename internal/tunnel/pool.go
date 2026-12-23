@@ -326,11 +326,9 @@ func (c *Client) openPoolStream() (*clientSession, *smux.Stream, error) {
 			return nil, nil, errNoHealthySession
 		}
 		cs.active.Add(1)
-		c.rebalanceSendWindows()
 		stream, err := cs.d.sm.OpenStream()
 		if err != nil {
 			cs.active.Add(-1)
-			c.rebalanceSendWindows()
 			cs.markUnhealthy("open stream: " + err.Error())
 			lastErr = err
 			continue
@@ -445,40 +443,6 @@ func (c *Client) poolSnapshots() []poolSessionSnapshot {
 		out = append(out, snap)
 	}
 	return out
-}
-
-// activeSessionCount is the number of pool sessions currently carrying at
-// least one stream.
-func (c *Client) activeSessionCount() int {
-	n := 0
-	for _, slot := range c.slots {
-		if cs := slot.get(); cs != nil && cs.active.Load() > 0 {
-			n++
-		}
-	}
-	return n
-}
-
-// rebalanceSendWindows shares the client's configured KCP send window across
-// concurrently active pool sessions (analogous to the server-side budget).
-// Single active session keeps the full configured window; with N active
-// sessions each active session gets base/N so uploads cannot multiply the
-// in-flight queue by the pool size. Idle sessions keep the full window so a
-// fresh stream starts without delay.
-func (c *Client) rebalanceSendWindows() {
-	active := c.activeSessionCount()
-	per := sharedSendWindowSize(c.cfg.KCPSendWindow, active)
-	for _, slot := range c.slots {
-		cs := slot.get()
-		if cs == nil || cs.d == nil || cs.d.ks == nil {
-			continue
-		}
-		target := c.cfg.KCPSendWindow
-		if cs.active.Load() > 0 {
-			target = per
-		}
-		cs.d.ks.SetWindowSize(target, c.cfg.KCPRecvWindow)
-	}
 }
 
 // healthySessionCount reports how many pool sessions can accept new streams.
