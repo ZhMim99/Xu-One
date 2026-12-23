@@ -1,0 +1,309 @@
+package tunnel
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"syscall"
+	"time"
+
+	"github.com/xtaci/kcp-go/v5"
+	"github.com/xtaci/smux"
+
+	"github.com/ZhMim99/Xu-One/internal/faketcp"
+)
+
+// configureKCP applies the Xu-One KCP parameters. Both client and server must
+// run in stream mode with matching MTU/window settings.
+func configureKCP(sess *kcp.UDPSession, mtu int) {
+	sess.SetStreamMode(true)
+	sess.SetNoDelay(1, 20, 2, 1) // nodelay=1, 20ms interval, fast resend x2, no congestion control
+	sess.SetWindowSize(1024, 1024)
+	sess.SetACKNoDelay(false)
+	if !sess.SetMtu(mtu) {
+		sess.SetMtu(DefaultMTU)
+	}
+}
+
+// newSmuxConfig returns the smux settings used on both ends. Protocol version
+// 2 has per-stream receive windows, which keeps one large download from
+// starving interactive streams. Keep-alives detect a dead tunnel within ~30s.
+func newSmuxConfig() *smux.Config {
+	c := smux.DefaultConfig()
+	c.Version = 2
+	c.KeepAliveInterval = 10 * time.Second
+	c.KeepAliveTimeout = 30 * time.Second
+	c.MaxFrameSize = 32768
+	c.MaxReceiveBuffer = 4 << 20
+	c.MaxStreamBuffer = 512 << 10
+	return c
+}
+
+// Server accepts FakeTCP/KCP sessions, authenticates them with pinned mutual
+// TLS 1.3 and proxies each smux stream to the requested TCP target.
+type Server struct {
+	cfg     ServerConfig
+	tlsConf *tls.Config
+	logger  *log.Logger
+	sem     chan struct{}
+
+	// AllowLocalTargets allows dialing loopback/private/link-local targets.
+	// It exists only for tests; never enable it on a real server.
+	AllowLocalTargets bool
+}
+
+// NewServer loads the certificate and key from disk and prepares the server.
+func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
+	if err := cfg.Normalize(); err != nil {
+		return nil, err
+	}
+	certPEM, err := os.ReadFile(cfg.CertFile)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", cfg.CertFile, err)
+	}
+	keyPEM, err := os.ReadFile(cfg.KeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", cfg.KeyFile, err)
+	}
+	tlsConf, err := ServerTLSConfig(certPEM, keyPEM, cfg.ClientPin)
+	if err != nil {
+		return nil, err
+	}
+	if logger == nil {
+		logger = log.New(os.Stdout, "", log.LstdFlags)
+	}
+	return &Server{cfg: cfg, tlsConf: tlsConf, logger: logger, sem: make(chan struct{}, cfg.MaxSessions)}, nil
+}
+
+// Run listens on the FakeTCP port and serves until ctx is cancelled.
+func (s *Server) Run(ctx context.Context) error {
+	ip := net.ParseIP(s.cfg.Listen)
+	if ip == nil {
+		auto, err := AutodetectListenIP()
+		if err != nil {
+			return fmt.Errorf("config listen is empty and no global unicast address was found: %w", err)
+		}
+		ip = auto
+	}
+	pc, err := faketcp.Listen(ip, s.cfg.Port)
+	if err != nil {
+		return err
+	}
+	defer pc.Close()
+
+	ln, err := kcp.ServeConn(nil, 0, 0, pc)
+	if err != nil {
+		return fmt.Errorf("kcp serve: %w", err)
+	}
+	defer ln.Close()
+
+	s.logger.Printf("listening on %s (FakeTCP, KCP stream mode, TLS 1.3 mutual pinning, smux v2)", pc.LocalAddr())
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = ln.Close()
+			_ = pc.Close()
+		case <-stop:
+		}
+	}()
+	defer close(stop)
+
+	go s.statsLoop(ctx, pc)
+
+	for {
+		sess, err := ln.AcceptKCP()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return fmt.Errorf("kcp accept: %w", err)
+		}
+		select {
+		case s.sem <- struct{}{}:
+		default:
+			s.logger.Printf("session limit reached (%d), rejecting %s", s.cfg.MaxSessions, sess.RemoteAddr())
+			_ = sess.Close()
+			continue
+		}
+		go func() {
+			defer func() { <-s.sem }()
+			s.handleSession(sess)
+		}()
+	}
+}
+
+func (s *Server) statsLoop(ctx context.Context, pc *faketcp.PacketConn) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			st := pc.Stats()
+			s.logger.Printf("stats peers=%d rx_seg=%d tx_seg=%d rx_bytes=%d tx_bytes=%d drop=%d rst=%d tx_err=%d sessions=%d/%d",
+				st.Peers, st.RxSegments, st.TxSegments, st.RxBytes, st.TxBytes, st.RxDropped, st.RxRST, st.TxErrors, len(s.sem), s.cfg.MaxSessions)
+		}
+	}
+}
+
+func (s *Server) handleSession(kc *kcp.UDPSession) {
+	configureKCP(kc, s.cfg.MTU)
+	defer kc.Close()
+	remote := kc.RemoteAddr().String()
+
+	tlsConn := tls.Server(kc, s.tlsConf)
+	_ = tlsConn.SetDeadline(time.Now().Add(20 * time.Second))
+	if err := tlsConn.Handshake(); err != nil {
+		s.logger.Printf("session %s: TLS handshake failed: %v", remote, err)
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+
+	sm, err := smux.Server(tlsConn, newSmuxConfig())
+	if err != nil {
+		s.logger.Printf("session %s: smux: %v", remote, err)
+		return
+	}
+	defer sm.Close()
+	s.logger.Printf("session %s: up", remote)
+	defer s.logger.Printf("session %s: closed", remote)
+
+	for {
+		stream, err := sm.AcceptStream()
+		if err != nil {
+			return
+		}
+		go s.handleStream(stream, remote)
+	}
+}
+
+func (s *Server) handleStream(stream *smux.Stream, session string) {
+	defer stream.Close()
+
+	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
+	atyp, addr, port, err := ReadRequest(stream)
+	if err != nil {
+		s.logger.Printf("session %s: bad request: %v", session, err)
+		return
+	}
+	_ = stream.SetReadDeadline(time.Time{})
+
+	target := HostPort(atyp, addr, port)
+	conn, err := dialTarget(target, s.AllowLocalTargets)
+	if err != nil {
+		s.logger.Printf("session %s: dial %s: %v", session, target, err)
+		_, _ = stream.Write([]byte{ReplyFailure})
+		return
+	}
+	if _, err := stream.Write([]byte{ReplyOK}); err != nil {
+		_ = conn.Close()
+		return
+	}
+	Relay(stream, conn)
+	_ = conn.Close()
+}
+
+var errBlockedTarget = errors.New("target address is not allowed (private, loopback or link-local)")
+
+// dialTarget dials target ("host:port") after checking every resolved
+// address, so the proxy cannot be used to reach the server's own private or
+// loopback services.
+func dialTarget(target string, allowLocal bool) (net.Conn, error) {
+	d := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	if !allowLocal {
+		d.Control = func(network, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil {
+				return err
+			}
+			if isBlockedIP(ip) {
+				return errBlockedTarget
+			}
+			return nil
+		}
+	}
+	return d.Dial("tcp", target)
+}
+
+func isBlockedIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsPrivate() {
+		return true
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		switch {
+		case b[0] == 0: // 0.0.0.0/8
+			return true
+		case b[0] == 100 && b[1] >= 64 && b[1] <= 127: // 100.64.0.0/10 CGNAT
+			return true
+		case b[0] == 169 && b[1] == 254: // link-local
+			return true
+		case b[0] == 192 && b[1] == 0 && b[2] == 0: // 192.0.0.0/24 IETF protocol assignments
+			return true
+		case b[0] >= 240: // 240.0.0.0/4 reserved / broadcast
+			return true
+		}
+	}
+	return false
+}
+
+// AutodetectListenIP returns the first global unicast address of an up
+// interface, preferring IPv6.
+func AutodetectListenIP() (net.IP, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var v4 net.IP
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := ipnet.IP
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			if ip.To4() == nil {
+				if ip.IsGlobalUnicast() && !ip.IsPrivate() {
+					return ip, nil
+				}
+				continue
+			}
+			if ip.IsGlobalUnicast() && !ip.IsPrivate() && v4 == nil {
+				v4 = ip
+			}
+		}
+	}
+	if v4 != nil {
+		return v4, nil
+	}
+	return nil, errors.New("no global unicast address on any interface")
+}

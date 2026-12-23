@@ -1,0 +1,182 @@
+// xuone-keygen prepares the server directory: it generates the self-signed
+// ECDSA certificates (server + client), pins them, writes config.json and
+// prints the client install bundle.
+package main
+
+import (
+	"crypto/x509"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+
+	"github.com/ZhMim99/Xu-One/internal/tunnel"
+)
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	dir := flag.String("dir", "/etc/xu-one", "server config directory")
+	listen := flag.String("listen", "", "IPv4/IPv6 address the server binds its raw socket to (default: auto-detect a global unicast address)")
+	port := flag.Int("port", tunnel.DefaultServerPort, "fake-TCP port")
+	socks := flag.String("socks", tunnel.DefaultSocksListen, "SOCKS5 listen address written into the client bundle")
+	mtu := flag.Int("mtu", tunnel.DefaultMTU, "KCP MTU written into server config and client bundle")
+	maxSessions := flag.Int("max-sessions", tunnel.DefaultMaxSessions, "max concurrent KCP sessions")
+	force := flag.Bool("force", false, "regenerate certificates even if they already exist")
+	flag.Parse()
+
+	if err := os.MkdirAll(*dir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "mkdir %s: %v\n", *dir, err)
+		return 1
+	}
+
+	listenIP := *listen
+	if listenIP == "" {
+		ip, err := tunnel.AutodetectListenIP()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cannot auto-detect listen address: %v (pass -listen)\n", err)
+			return 1
+		}
+		listenIP = ip.String()
+	}
+	if net.ParseIP(listenIP) == nil {
+		fmt.Fprintf(os.Stderr, "-listen %q is not an IP address\n", listenIP)
+		return 1
+	}
+
+	serverCert := filepath.Join(*dir, "server.crt")
+	serverKey := filepath.Join(*dir, "server.key")
+	clientCert := filepath.Join(*dir, "client.crt")
+	clientKey := filepath.Join(*dir, "client.key")
+
+	if *force || !fileExists(serverCert) || !fileExists(serverKey) {
+		c, k, err := tunnel.GenerateCert("xu-one-server", x509.ExtKeyUsageServerAuth)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "generate server certificate: %v\n", err)
+			return 1
+		}
+		if err := writeFile(serverCert, c, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		if err := writeFile(serverKey, k, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+	}
+	if *force || !fileExists(clientCert) || !fileExists(clientKey) {
+		c, k, err := tunnel.GenerateCert("xu-one-client", x509.ExtKeyUsageClientAuth)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "generate client certificate: %v\n", err)
+			return 1
+		}
+		if err := writeFile(clientCert, c, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		if err := writeFile(clientKey, k, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+	}
+
+	serverCertPEM, err := os.ReadFile(serverCert)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read %s: %v\n", serverCert, err)
+		return 1
+	}
+	clientCertPEM, err := os.ReadFile(clientCert)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read %s: %v\n", clientCert, err)
+		return 1
+	}
+	clientKeyPEM, err := os.ReadFile(clientKey)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read %s: %v\n", clientKey, err)
+		return 1
+	}
+	serverPin, err := tunnel.CertPin(serverCertPEM)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server pin: %v\n", err)
+		return 1
+	}
+	clientPin, err := tunnel.CertPin(clientCertPEM)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "client pin: %v\n", err)
+		return 1
+	}
+
+	sc := tunnel.ServerConfig{
+		Listen:      listenIP,
+		Port:        *port,
+		CertFile:    serverCert,
+		KeyFile:     serverKey,
+		ClientPin:   clientPin,
+		MTU:         *mtu,
+		MaxSessions: *maxSessions,
+	}
+	if err := sc.Normalize(); err != nil {
+		fmt.Fprintf(os.Stderr, "server config: %v\n", err)
+		return 1
+	}
+	rawCfg, err := json.MarshalIndent(sc, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	if err := writeFile(filepath.Join(*dir, "config.json"), append(rawCfg, '\n'), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+
+	cc := tunnel.ClientConfig{
+		Server:      net.JoinHostPort(listenIP, strconv.Itoa(*port)),
+		CertPin:     serverPin,
+		ClientCert:  string(clientCertPEM),
+		ClientKey:   string(clientKeyPEM),
+		SocksListen: *socks,
+		MTU:         *mtu,
+	}
+	if err := cc.Normalize(); err != nil {
+		fmt.Fprintf(os.Stderr, "client config: %v\n", err)
+		return 1
+	}
+	bundle, err := cc.EncodeBundle()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	bundlePath := filepath.Join(*dir, "client-bundle.txt")
+	if err := writeFile(bundlePath, []byte(bundle+"\n"), 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+
+	fmt.Printf("server_listen=%s\n", cc.Server)
+	fmt.Printf("server_cert_pin=%s\n", serverPin)
+	fmt.Printf("client_cert_pin=%s\n", clientPin)
+	fmt.Printf("config=%s\n", filepath.Join(*dir, "config.json"))
+	fmt.Printf("bundle_file=%s\n", bundlePath)
+	fmt.Printf("BUNDLE=%s\n", bundle)
+	return 0
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func writeFile(path string, data []byte, mode os.FileMode) error {
+	if err := os.WriteFile(path, data, mode); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
+	return nil
+}
