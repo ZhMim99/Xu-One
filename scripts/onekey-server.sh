@@ -46,8 +46,8 @@ fi
 if [ -z "$INSTALLER" ]; then
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die "curl or wget is required"
   INSTALLER="$WORK/install-server.sh"
-  url="${BASE_URL}/install-server.sh"
-  log "downloading ${url}"
+  url="${BASE_URL}/install-server.sh?ts=$(date +%s)"
+  log "downloading ${BASE_URL}/install-server.sh"
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --retry 3 --connect-timeout 20 -o "$INSTALLER" "$url" || die "download failed: $url"
   else
