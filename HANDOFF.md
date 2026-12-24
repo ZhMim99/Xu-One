@@ -2,6 +2,13 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.00000000000 2026-12-25 凌晨 2：RTT 自适应 cwnd 尝试（失败，已回滚）
+
+- 方案：autoCC 把固定 1MiB 上限换成 dynCap（1MiB→4MiB），每 100ms 调一次：srtt≤minRTT+3ms → +256KiB；srtt≥minRTT+20ms → ×3/4；中间保持。
+- 结果：**灾难性**。dynCap 100ms +256KiB 涨太快：3 秒内 1MiB→4MiB（日志 cwnd 1048576→2028602→3231680→4194304）；BBR 仍在 STARTUP（pacing 2.885×）→ 瞬间 ~27k pkt/s 爆发 → 队列爆 → RTT 0.8→15s → lost 5000+ → BBR 自身 cwnd 塌到 ~9KB → 吞吐掉到 1.6–3.3MB/s，30s 下不完 100MB。
+- 结论：RTT 反馈滞后，单靠它收不住；放开 cwnd 就会触发 BBR STARTUP 爆发。另外从 1MiB 稳定态数据看：in-flight≈11.1MB/s×0.062s≈0.69MB < 1MiB 上限 —— 稳态下 cwnd 并非完全吃满，**限速更多是 BBR 的 pacing/bw 估计（~11MB/s）**，不是单纯 cap。
+- 已回滚：`git checkout -- xu/internal/transport/auto_cc.go`；两端重建部署 v0.7.1；`XU_AUTO_DEBUG` 已清；回滚后测速 **12.6MB/s**（104.86MB/8.31s）✓。
+
 ## 0.0000000000 2026-12-25 凌晨：破云 brea.cloud 对照实验 —— ~11MB/s 不是 AWS 限制，是 1MiB cwnd 上限
 
 - 方法：把同一份 xu（v0.7.1 构建）临时放到破云（38.247.26.28，root，SSH 31266；一次性的 /tmp/xu-test + /tmp/xu-test-server.yaml，UDP 4433），本机临时客户端（10990，transport udpfec）经它下载 OVH 100MB；测完已 kill 并删除全部临时文件，未动其 sing-box/caddy/kcp-over-tcp-server 等现有服务。
