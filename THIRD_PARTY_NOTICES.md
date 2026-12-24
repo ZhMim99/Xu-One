@@ -36,6 +36,23 @@ previously released under MIT remains available under the MIT terms preserved
 in `LICENSE-Xu-One-MIT`; recipients of this repository receive the combined
 work under AGPL-3.0.
 
+## Xu (merged UDP tunnel project)
+
+- Upstream project: <https://github.com/ZhMim99/Xu> (same author as Xu-One)
+- Merged version: **v0.7.2**, copied unmodified into `xu/` as a nested Go
+  module (module path `xu` kept unchanged so future upstream syncs stay
+  trivial). The root Xu-One module does not import it; `xu` builds its own
+  `xu` binary (client + server) from `xu/cmd/xu`.
+- Own-code license: **MIT** (`xu/LICENSE`, "Xu contributors").
+- Binary licensing note: the `xu` binary links
+  `github.com/sagernet/sing` and `github.com/sagernet/sing-quic`
+  (**GPL-3.0-or-later**), so the combined `xu` binary is GPL-3.0-or-later
+  even though Xu's own source files are MIT. This is compatible with the
+  repository-wide AGPL-3.0 (GPLv3/AGPLv3 combination is explicitly permitted).
+- Xu adds a second, independent UDP data path (QUIC + adaptive congestion
+  control, SOCKS5 127.0.0.1:10808 by default). It does not replace or modify
+  the Xu-One TCP main link (ported kcp-over-tcp engine).
+
 ## Other dependencies
 
 - `github.com/xtaci/kcp-go/v5` — MIT (legacy fork retained at
@@ -47,3 +64,8 @@ work under AGPL-3.0.
 - `gopkg.in/yaml.v3` — MIT/Apache-2.0
 - WinDivert 2.2.2 (legacy Windows packaging) — LGPLv3, unmodified
 - Npcap — runtime requirement of the ported Windows client; not bundled
+- `github.com/sagernet/sing`, `github.com/sagernet/sing-quic` — GPL-3.0-or-later (xu UDP path)
+- `github.com/sagernet/quic-go` — MIT (xu UDP path)
+- `github.com/metacubex/utls` — BSD-3-Clause (xu UDP path, via sing)
+- `github.com/klauspost/reedsolomon`, `github.com/klauspost/cpuid/v2` — MIT (xu FEC)
+- `github.com/andybalholm/brotli` — MIT; `github.com/klauspost/compress` — BSD-3-Clause/MIT (via sing)

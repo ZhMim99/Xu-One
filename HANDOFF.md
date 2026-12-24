@@ -2,6 +2,22 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.0 第二轮（2026-12-24）：合并 Xu UDP + 双协议一键脚本（仅仓库改动，未部署）
+
+- **合并**：作者自有 UDP 项目 [Xu](https://github.com/ZhMim99/Xu) v0.7.2 原样复制到 `xu/`（嵌套 Go 模块，模块名 `xu` 不改，零代码改动，便于日后同步上游）。根模块不 import 它；`xu` 单独编译 `xu` 二进制（client/server 子命令）。
+  - 许可：Xu 自有代码 MIT（`xu/LICENSE`）；二进制链接 sagernet/sing、sing-quic（GPL-3.0+）→ 二进制整体 GPL-3.0+，与仓库 AGPL-3.0 兼容。已更新 `THIRD_PARTY_NOTICES.md`。
+  - 两条数据面并行独立：TCP 主链路（kco 引擎，1081）不动；UDP 新通道默认 10808。**未改动当前线上两端任何部署/配置/服务**。
+- **新脚本**（旧 v0.4 脚本已备份到 `scripts/legacy/`）：
+  - `scripts/install-server.sh`（重写）：全新服务器一键装双协议。默认先取 GitHub Release，失败自动回退 git clone + 源码编译（自动装 Go 1.27.5）；也支持 `--binary-dir`（scp 预编译）与 `--source [DIR]`。生成 `/etc/xu-one/kcp.yaml` + `/etc/xu/server.yaml`（各自随机 PSK），注册 xu-one / xu / xu-one-firewall（RST 抑制）三个 systemd 单元，xu-one 带 AF_PACKET；本机 ufw/firewalld/nft 存在才放行 TCP 4000 + UDP 4433；云安全组需手动放行。客户端配置包输出 `/etc/xu-one/client-bundle/`（kcp.yaml + xu-client.yaml + README，600）。升级重跑保留 PSK/端口，旧二进制备份 `.bak.<ts>`。子命令 status/bundle/uninstall [--purge]。
+  - `scripts/onekey-windows.bat`（重写，自包含 bat+内嵌 PS1）：双击自动提权；优先本地包（同目录/update\），否则下载两仓库最新 Release（Xu 包 SHA256 校验）；配置从 `client-configs\` 安装；旧文件备份 `XuOne-2\backup\<ts>\`；TCP 复用任务 XuOneClient2，UDP 新建 XuOneUdpClient（SYSTEM、开机自启、崩溃 1 分钟重启、日志 xu-client.log 启动时 >10MB 轮转）；生成 FlClash 节点片段（不动 FlClash）；Npcap 缺失只影响 TCP；参数 -DryRun/-LocalOnly/-NoSmoke。
+  - `.github/workflows/release.yml`（重写，旧版备份 legacy/release.v0.4.yml）：tag v* 触发，产出 xuone-server-linux-{amd64,arm64}、xuone-client-windows-amd64.exe、XuOne-client-windows-amd64.zip、xu-linux-{amd64,arm64}.zip、xu-windows-amd64.zip、SHA256SUMS.txt；不再打包 WinDivert/keygen。**仅在推送 tag 后才会生效，尚未推送。**
+- **本地验证**：根模块与 xu 模块 `go build ./...` 均通过；xu 单测（auth/config/proto/fec -short）通过；install-server.sh `bash -n` 通过；bat PS 载荷 Parser 无错误、`-DryRun -LocalOnly` 实测通过；release.yml YAML 解析通过。
+- **本地构建产物**（dist/，未提交）：xu-windows-amd64.exe SHA256 前缀 7BF7035A3A79120C、xu-linux-amd64 81F1A843A28F5811、xu-linux-arm64 8F2FB2F0559397E8（xu version 0.7.2）。
+- **待用户确认**：
+  1. 是否推送合并后的代码到 GitHub（main 或新分支）并发布 Release —— 这是"全新服务器联网一键"与"bat 在线升级"的前提；当前 v0.6.x 与本次合并都只在本地。
+  2. 全新服务器到位后实测一键安装（当前 AWS 未动，不应在其上加装 UDP 除非用户明确要求）。
+  3. 本机 XuOneClient（旧 v0.4，1080）与 XuOneClient2 并存，未动；是否停用旧任务由用户决定。
+
 ## 0. 当前实际部署：v0.6.1（直接移植 kcp-over-tcp v1.6.1）
 
 - 源码分支：`port-kcp-over-tcp`；核心改动：

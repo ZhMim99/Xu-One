@@ -9,6 +9,43 @@
 > - Windows 客户端后台运行时将日志写入 `C:\ProgramData\XuOne\logs\client.log`（超过 10 MB 自动轮转 `.1`），可用 `XUONE_LOG_FILE` 覆盖路径；防火墙抑制规则名使用独立的 `xuone-in` / `xuone-out`，不会覆盖 kcp-over-tcp 的规则。
 > - 下面的协议、目录和命令章节保留为历史 v0.4/v0.5 自研实现文档，**不是** v0.6.x 的当前数据面说明；当前移植代码位于 `internal/kco/`、`internal/kcoapp/` 与 `internal/kco/kcpgo/`，配置模板见 `scripts/kcp-server.example.yaml` 与 `scripts/kcp-client.example.yaml`。
 
+## 双协议一键安装（Xu-One TCP + Xu UDP，2026-12-24 合并）
+
+本仓库已合并作者自己的 UDP 项目 [Xu](https://github.com/ZhMim99/Xu) v0.7.2（MIT 自有代码，位于 `xu/` 嵌套 Go 模块，独立编译为 `xu` 二进制；二进制因链接 GPL 依赖整体为 GPL-3.0+，与仓库 AGPL-3.0 兼容，详见 `THIRD_PARTY_NOTICES.md`）。两条数据面**互相独立、并行运行**：
+
+| 通道 | 引擎 | 本地 SOCKS5 | 服务端端口 | 运行依赖 |
+|---|---|---|---|---|
+| Xu-One TCP | FakeTCP + KCP brutal + TLS 伪装（移植 kcp-over-tcp v1.6.1） | `127.0.0.1:1081` | TCP 4000 | 服务端 root/AF_PACKET + RST 抑制；客户端 Npcap |
+| Xu UDP | QUIC + 自适应拥塞控制（cc=auto, transport=auto） | `127.0.0.1:10808` | UDP 4433 | 零特权、零驱动 |
+
+### 全新服务器一键安装（两个协议 + 两份配置）
+
+```bash
+# root 运行；默认 TCP 4000 + UDP 4433，自动生成两份独立 PSK 配置
+bash <(curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/install-server.sh)
+# 离线/未发布 Release 时：
+bash install-server.sh --binary-dir /path/to/binaries   # xuone-server-linux-<arch> + xu-linux-<arch>
+bash install-server.sh --source /path/to/repo            # 从源码编译（自动装 Go）
+```
+
+- 生成 `/etc/xu-one/kcp.yaml`（TCP）与 `/etc/xu/server.yaml`（UDP），注册 `xu-one.service` / `xu.service` / `xu-one-firewall.service`（RST 抑制），开机自启。
+- 客户端配置包输出在 `/etc/xu-one/client-bundle/`（`kcp.yaml` + `xu-client.yaml`，含 PSK，权限 600）；`install-server.sh bundle` 可重新打印。
+- 升级：重跑同一命令，保留现有 PSK/端口/配置；旧二进制自动备份 `.bak.<时间戳>`。
+- **云安全组需放行 TCP 4000 + UDP 4433**（脚本只处理本机防火墙）。
+- 子命令：`status` / `bundle` / `uninstall [--purge]`。
+
+### Windows 一键安装/升级（bat）
+
+双击 `scripts/onekey-windows.bat`（自动提权）：
+
+1. 优先使用 bat 同目录或 `update\` 下的本地安装包（`xuone-client*.exe`、`xu-windows-amd64.zip`），否则自动下载两个仓库的最新 Release（Xu 包带 SHA256 校验）。
+2. 把服务器生成的两份配置放进 `client-configs\` 子目录即自动安装；旧文件先备份到 `C:\Program Files\XuOne-2\backup\<时间戳>\`。
+3. TCP 走既有计划任务 `XuOneClient2`（SYSTEM、开机自启）；UDP 新建 `XuOneUdpClient`（SYSTEM、开机自启、崩溃 1 分钟自动重启），日志 `C:\ProgramData\XuOne\logs\xu-client.log`（启动时 >10 MB 轮转）。
+4. 生成 FlClash 节点片段 `xu-one-clash-nodes.yaml`（1081/10808 两个 SOCKS5 节点），**不会改动 FlClash 本身**；TCP 需要 Npcap，缺失时提示下载但不影响 UDP。
+5. 参数：`-DryRun`（只打印计划）、`-LocalOnly`（不联网）、`-NoSmoke`（跳过烟测）。
+
+> 旧 v0.4 安装脚本（config.json + 证书流程）已备份到 `scripts/legacy/`，不再适用于 v0.6.x。
+
 旧版（v0.4.x 及更早）：本机 SOCKS5 → smux 多路复用 → TLS 1.3（双向证书 pin）→ KCP（stream 模式）→ FakeTCP（伪装 TCP 的原始套接字 / WinDivert）→ 服务端 → 目标站点。
 
 - 服务端：Debian 11 x86_64（systemd + iptables/ip6tables），支持 IPv4 与 IPv6 双栈监听，raw `ip6:tcp` / `ip4:tcp` 套接字。

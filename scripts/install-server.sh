@@ -1,165 +1,365 @@
 #!/usr/bin/env bash
-# Xu-One server installer (Debian/Ubuntu, systemd, iptables/ip6tables).
+# ============================================================================
+# Xu-One 双协议服务端一键安装（全新 Debian/Ubuntu/CentOS 服务器，零交互）
 #
-#   bash install-server.sh [--version v0.1.0] [--listen IP] [--port 4000]
-#                          [--socks 127.0.0.1:1080] [--binary-dir DIR]
-#                          [--rotate-keys] [--no-firewall]
-#   bash install-server.sh --bundle            # print the client bundle again
-#   bash install-server.sh --uninstall [--purge]
+#   协议 1: Xu-One TCP  — FakeTCP + KCP brutal + TLS 伪装 (xuone-server)
+#   协议 2: Xu     UDP  — QUIC + 自适应拥塞控制        (xu server)
 #
-# Must be run as root. Safe to re-run (idempotent).
+# 用法（root）:
+#   bash install-server.sh                     # 默认: TCP 4000 + UDP 4433
+#   bash <(curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu-One/main/scripts/install-server.sh)
+#
+# 二进制来源（按优先级）:
+#   --binary-dir DIR   使用本地预编译二进制 (xuone-server-linux-<arch>, xu-linux-<arch>)
+#   --source [DIR]     从源码编译（DIR 为仓库根目录；省略则 git clone GitHub）
+#   默认               先尝试 GitHub Release，失败自动回退源码编译
+#
+# 环境变量:
+#   XUONE_PORT=4000    Xu-One TCP 端口        XU_PORT=4433      Xu UDP 端口
+#   XUONE_MBPS=300     KCP brutal 带宽声明    XU_CC=auto        Xu 拥塞控制
+#   XU_TRANSPORT=auto  Xu 传输通道           XUONE_PSK/XU_PSK  指定 PSK
+#   XUONE_VER=vX.Y.Z   指定 Xu-One 版本      XU_VER=vX.Y.Z     指定 Xu 版本
+#   XUONE_BRANCH=main  源码编译分支          XU_MIRROR=1       GitHub 加速镜像
+#   XU_ADDR=1.2.3.4    客户端配置里填的服务器公网地址（默认自动探测）
+#
+# 子命令:
+#   install-server.sh status      查看两个服务状态与版本
+#   install-server.sh bundle      重新打印客户端配置（含 PSK，注意保密）
+#   install-server.sh uninstall [--purge]   卸载（默认保留配置）
+#
+# 升级: 重跑 install 即升级二进制；已有配置/PSK/端口全部保留，客户端无需改动。
+# 云安全组: 需放行 TCP 端口与 UDP 端口（脚本只改本机防火墙）。
+# ============================================================================
 set -euo pipefail
+trap 'echo -e "\033[31m[xu-one] 脚本第 ${LINENO} 行执行失败（退出码 $?）\033[0m" >&2' ERR
 
-REPO="ZhMim99/Xu-One"
-CONF_DIR="/etc/xu-one"
+REPO_ONE="ZhMim99/Xu-One"
+REPO_XU="ZhMim99/Xu"
+GO_MIN="1.27.5"
+GO_DL_VER="go1.27.5"
+
+XUONE_PORT="${XUONE_PORT:-4000}"
+XU_PORT="${XU_PORT:-4433}"
+XUONE_MBPS="${XUONE_MBPS:-300}"
+XU_CC="${XU_CC:-auto}"
+XU_TRANSPORT="${XU_TRANSPORT:-auto}"
+XUONE_PSK="${XUONE_PSK:-}"
+XU_PSK="${XU_PSK:-}"
+XUONE_VER="${XUONE_VER:-}"
+XU_VER="${XU_VER:-}"
+XUONE_BRANCH="${XUONE_BRANCH:-main}"
+MIRROR="${XU_MIRROR:-0}"
+XU_ADDR="${XU_ADDR:-}"
+
+CONF_ONE="/etc/xu-one"
+CONF_XU="/etc/xu"
 BIN_DIR="/usr/local/bin"
 UNIT_DIR="/etc/systemd/system"
-SERVICE="xu-one"
-FW_SERVICE="xu-one-firewall"
+BUNDLE_DIR="$CONF_ONE/client-bundle"
 
-VERSION="latest"
-LISTEN_IP=""
-PORT="4000"
-SOCKS="127.0.0.1:1080"
 BINARY_DIR=""
-ROTATE_KEYS=0
-ACTION="install"
-PURGE=0
+SOURCE_MODE=0
+SOURCE_DIR=""
 NO_FIREWALL=0
+PURGE=0
+ACTION="install"
 
-log() { printf '[xu-one] %s\n' "$*"; }
-die() { printf '[xu-one] ERROR: %s\n' "$*" >&2; exit 1; }
+RED='\033[31m'; GREEN='\033[32m'; YELLOW='\033[33m'; PLAIN='\033[0m'
+info(){ echo -e "${GREEN}[xu-one]${PLAIN} $*"; }
+warn(){ echo -e "${YELLOW}[xu-one]${PLAIN} $*"; }
+die(){ echo -e "${RED}[xu-one] ERROR:${PLAIN} $*" >&2; exit 1; }
 
-usage() { sed -n '2,11p' "$0"; }
+usage(){ sed -n '2,30p' "$0"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --version)     VERSION="${2:?--version needs a value}"; shift 2 ;;
-    --listen)      LISTEN_IP="${2:?--listen needs a value}"; shift 2 ;;
-    --port)        PORT="${2:?--port needs a value}"; shift 2 ;;
-    --socks)       SOCKS="${2:?--socks needs a value}"; shift 2 ;;
-    --binary-dir)  BINARY_DIR="${2:?--binary-dir needs a value}"; shift 2 ;;
-    --rotate-keys) ROTATE_KEYS=1; shift ;;
+    --binary-dir)  BINARY_DIR="${2:?--binary-dir 需要目录}"; shift 2 ;;
+    --source)      SOURCE_MODE=1; if [ -n "${2:-}" ] && [ "${2#--}" = "$2" ]; then SOURCE_DIR="$2"; shift 2; else shift; fi ;;
     --no-firewall) NO_FIREWALL=1; shift ;;
-    --bundle)      ACTION="bundle"; shift ;;
-    --uninstall)   ACTION="uninstall"; shift ;;
+    --addr)        XU_ADDR="${2:?--addr 需要地址}"; shift 2 ;;
+    --port)        XUONE_PORT="${2:?}"; shift 2 ;;
+    --udp-port)    XU_PORT="${2:?}"; shift 2 ;;
     --purge)       PURGE=1; shift ;;
+    install|status|bundle|uninstall) ACTION="$1"; shift ;;
     -h|--help)     usage; exit 0 ;;
-    *)             die "unknown argument: $1 (try --help)" ;;
+    *) die "未知参数: $1 (--help 查看用法)" ;;
   esac
 done
 
-[ "$(id -u)" -eq 0 ] || die "must be run as root (use: sudo bash $0 ...)"
+[ "$(id -u)" -eq 0 ] || die "请以 root 运行: sudo bash $0 ..."
 
-if [ "$ACTION" = "bundle" ]; then
-  [ -f "$CONF_DIR/client-bundle.txt" ] || die "$CONF_DIR/client-bundle.txt not found; run the installer first"
-  cat "$CONF_DIR/client-bundle.txt"
-  exit 0
+# ---------- 下载工具 ----------
+DL=""
+if command -v curl >/dev/null 2>&1; then DL=curl
+elif command -v wget >/dev/null 2>&1; then DL=wget
+else
+  info "安装 curl..."
+  if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq curl
+  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q curl
+  elif command -v yum >/dev/null 2>&1; then yum install -y -q curl
+  else die "无 curl/wget 且无法自动安装"; fi
+  DL=curl
 fi
 
-remove_firewall_rules() {
-  if [ -x "$CONF_DIR/firewall.sh" ]; then
-    "$CONF_DIR/firewall.sh" down || true
+fetch(){ # fetch URL DEST
+  if [ "$DL" = curl ]; then curl -fsSL --connect-timeout 15 --retry 2 -o "$2" "$1"
+  else wget -q --timeout=20 -O "$2" "$1"; fi
+}
+fetch_text(){ if [ "$DL" = curl ]; then curl -fsSL --connect-timeout 10 "$1"; else wget -q --timeout=15 -O- "$1"; fi; }
+
+gh_urls(){ # gh_urls <repo> <path-after-github.com> -> 直连+镜像候选
+  local base="https://github.com/$1/$2"
+  if [ "$MIRROR" = "1" ]; then
+    echo "https://ghproxy.net/$base"
+    echo "https://gh-proxy.com/$base"
+    echo "$base"
+  else
+    echo "$base"
+    echo "https://ghproxy.net/$base"
+    echo "https://gh-proxy.com/$base"
   fi
 }
+fetch_gh(){ # fetch_gh <repo> <path> <dest>
+  local u
+  while read -r u; do
+    if fetch "$u" "$3"; then return 0; fi
+  done < <(gh_urls "$1" "$2")
+  return 1
+}
+latest_ver(){ # latest_ver <repo>
+  local t=""
+  t=$(fetch_text "https://api.github.com/repos/$1/releases/latest" 2>/dev/null | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+  echo "$t"
+}
+rand_psk(){ head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32; }
+ts(){ date +%Y%m%d-%H%M%S; }
 
-if [ "$ACTION" = "uninstall" ]; then
-  log "stopping and disabling services"
-  systemctl disable --now "$SERVICE" 2>/dev/null || true
-  systemctl disable --now "$FW_SERVICE" 2>/dev/null || true
-  remove_firewall_rules
-  rm -f "$UNIT_DIR/$SERVICE.service" "$UNIT_DIR/$FW_SERVICE.service"
-  systemctl daemon-reload || true
-  rm -f "$BIN_DIR/xuone-server" "$BIN_DIR/xuone-keygen" "$BIN_DIR/xuone-client"
-  log "removed $BIN_DIR/xuone-{server,keygen,client} and systemd units"
-  if [ "$PURGE" = 1 ]; then
-    rm -rf "$CONF_DIR"
-    log "removed $CONF_DIR (keys, config, bundle)"
-  else
-    log "kept $CONF_DIR (keys, config, bundle). Re-run with --purge to delete it."
-  fi
-  log "uninstall done"
-  exit 0
-fi
+installed_one_ver(){ if [ -x "$BIN_DIR/xuone-server" ]; then "$BIN_DIR/xuone-server" --version 2>/dev/null | head -1; fi; }
+installed_xu_ver(){ if [ -x "$BIN_DIR/xu" ]; then "$BIN_DIR/xu" version 2>/dev/null | head -1; fi; }
 
-# ---------------------------------------------------------------------------
-# install
-# ---------------------------------------------------------------------------
-[ -d /run/systemd/system ] || die "systemd is required (this installer targets Debian/Ubuntu)"
-
-case "$(uname -m)" in
-  x86_64|amd64)  ARCH="amd64" ;;
-  aarch64|arm64) ARCH="arm64" ;;
-  *) die "unsupported architecture: $(uname -m) (supported: x86_64, aarch64)" ;;
+# ---------- 子命令 ----------
+case "$ACTION" in
+  status)
+    info "Xu-One TCP: $(installed_one_ver)"
+    systemctl is-active xu-one 2>/dev/null || true
+    info "Xu UDP: $(installed_xu_ver)"
+    systemctl is-active xu 2>/dev/null || true
+    ss -ulnp 2>/dev/null | grep ":$XU_PORT" || true
+    echo "管理: systemctl status xu-one xu | journalctl -u xu-one -u xu -f"
+    exit 0 ;;
+  bundle)
+    [ -d "$BUNDLE_DIR" ] || die "$BUNDLE_DIR 不存在，请先运行 install"
+    for f in "$BUNDLE_DIR/kcp.yaml" "$BUNDLE_DIR/xu-client.yaml"; do
+      echo "===== $f ====="; cat "$f"; echo
+    done
+    exit 0 ;;
+  uninstall)
+    systemctl disable --now xu-one xu xu-one-firewall 2>/dev/null || true
+    [ -x "$CONF_ONE/firewall.sh" ] && "$CONF_ONE/firewall.sh" down || true
+    rm -f "$UNIT_DIR/xu-one.service" "$UNIT_DIR/xu.service" "$UNIT_DIR/xu-one-firewall.service"
+    systemctl daemon-reload || true
+    rm -f "$BIN_DIR/xuone-server" "$BIN_DIR/xu"
+    if [ "$PURGE" = 1 ]; then rm -rf "$CONF_ONE" "$CONF_XU"; info "已删除配置目录"
+    else info "保留 $CONF_ONE 与 $CONF_XU（--purge 可删除）"; fi
+    info "卸载完成"
+    exit 0 ;;
 esac
 
-if [ -z "$BINARY_DIR" ] && [ "$VERSION" = "latest" ]; then
-  command -v curl >/dev/null 2>&1 || die "curl is required to download releases (or pass --binary-dir)"
-  # NOTE: no -L here: with -L curl follows the redirect and %{redirect_url} becomes empty.
-  VERSION="$(curl -fsS --connect-timeout 20 -o /dev/null -w '%{redirect_url}' "https://github.com/${REPO}/releases/latest" | sed -n 's#.*/tag/##p')"
-  [ -n "$VERSION" ] || die "could not resolve the latest release of ${REPO} (pass --version vX.Y.Z explicitly, or use --binary-dir)"
-fi
-log "architecture=${ARCH} version=${VERSION}"
+# ---------- 环境检查 ----------
+[ -d /run/systemd/system ] || die "需要 systemd（Debian/Ubuntu/CentOS 等主流发行版）"
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=amd64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) die "不支持的架构: $(uname -m)" ;;
+esac
+case "$XU_CC" in auto|bbr|brutal|cubic) ;; *) die "XU_CC 仅支持 auto|bbr|brutal|cubic" ;; esac
+case "$XU_TRANSPORT" in auto|quic|udpfec) ;; *) die "XU_TRANSPORT 仅支持 auto|quic|udpfec" ;; esac
 
-fetch_bin() { # $1 = asset name, $2 = destination path
-  local name="$1" dest="$2"
-  if [ -n "$BINARY_DIR" ]; then
-    [ -f "$BINARY_DIR/$name" ] || die "missing $BINARY_DIR/$name"
-    install -m 0755 "$BINARY_DIR/$name" "$dest"
-    return 0
+TMP="$(mktemp -d /tmp/xu-one-install.XXXXXX)"
+cleanup(){ rm -rf "$TMP"; }
+trap cleanup EXIT
+
+# ---------- 源码编译 ----------
+ensure_go(){
+  local v=""
+  if command -v go >/dev/null 2>&1; then
+    v="$(go version | awk '{print $3}' | sed 's/^go//')"
+    if [ "$(printf '%s\n' "$GO_MIN" "$v" | sort -V | head -1)" = "$GO_MIN" ]; then
+      echo "go"; return 0
+    fi
+    warn "系统 Go $v 低于 $GO_MIN，安装 $GO_DL_VER 到 /usr/local/go" >&2
   fi
-  local url="https://github.com/${REPO}/releases/download/${VERSION}/${name}"
-  local tmp
-  tmp="$(mktemp -d)"
-  log "downloading $url"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --connect-timeout 20 -o "$tmp/$name" "$url" || { rm -rf "$tmp"; die "download failed: $url (copy binaries over scp and use --binary-dir as a fallback)"; }
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$tmp/$name" "$url" || { rm -rf "$tmp"; die "download failed: $url"; }
-  else
-    die "neither curl nor wget is available"
+  if [ -x /usr/local/go/bin/go ]; then
+    v="$(/usr/local/go/bin/go version | awk '{print $3}' | sed 's/^go//')"
+    if [ "$(printf '%s\n' "$GO_MIN" "$v" | sort -V | head -1)" = "$GO_MIN" ]; then
+      echo "/usr/local/go/bin/go"; return 0
+    fi
   fi
-  install -m 0755 "$tmp/$name" "$dest"
-  rm -rf "$tmp"
+  info "下载 $GO_DL_VER.linux-$ARCH ..." >&2
+  local ok=0 u
+  for u in "https://go.dev/dl/$GO_DL_VER.linux-$ARCH.tar.gz" "https://golang.google.cn/dl/$GO_DL_VER.linux-$ARCH.tar.gz"; do
+    if fetch "$u" "$TMP/go.tgz"; then ok=1; break; fi
+  done
+  [ "$ok" = 1 ] || die "Go 下载失败（可改用 --binary-dir 上传预编译二进制）"
+  [ -d /usr/local/go ] && mv /usr/local/go "/usr/local/go.old.$(ts)"
+  tar -C /usr/local -xzf "$TMP/go.tgz"
+  echo "/usr/local/go/bin/go"
 }
 
-log "installing binaries into $BIN_DIR"
-fetch_bin "xuone-server-linux-${ARCH}" "$BIN_DIR/xuone-server"
-fetch_bin "xuone-keygen-linux-${ARCH}" "$BIN_DIR/xuone-keygen"
+build_from_source(){
+  local src="$1"
+  if [ -z "$src" ]; then
+    command -v git >/dev/null 2>&1 || {
+      info "安装 git..."
+      if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq git
+      elif command -v dnf >/dev/null 2>&1; then dnf install -y -q git
+      elif command -v yum >/dev/null 2>&1; then yum install -y -q git
+      else die "需要 git"; fi
+    }
+    src="$TMP/src"
+    info "克隆 $REPO_ONE ($XUONE_BRANCH) ..."
+    local ok=0 u
+    while read -r u; do
+      if git clone --depth 1 --branch "$XUONE_BRANCH" "$u" "$src" 2>/dev/null; then ok=1; break; fi
+      rm -rf "$src"
+    done < <(gh_urls "$REPO_ONE" ".git")
+    [ "$ok" = 1 ] || die "git clone 失败（v0.6.x 若尚未推送，请用 --source DIR 或 --binary-dir）"
+  fi
+  [ -f "$src/go.mod" ] || die "$src 不是 Xu-One 仓库根目录"
+  [ -f "$src/xu/go.mod" ] || die "$src/xu 不存在（需要已合并 Xu 的仓库版本）"
+  local go_bin; go_bin="$(ensure_go)"
+  info "使用 $go_bin 编译..."
+  export GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH"
+  export GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
+  local ver="${XUONE_VER:-source-$(cd "$src" && git rev-parse --short HEAD 2>/dev/null || echo unknown)}"
+  (cd "$src" && "$go_bin" build -trimpath -ldflags "-s -w -X main.version=$ver" -o "$TMP/xuone-server-linux-$ARCH" ./cmd/xuone-server) || die "xuone-server 编译失败"
+  (cd "$src/xu" && "$go_bin" build -trimpath -ldflags "-s -w" -o "$TMP/xu-linux-$ARCH" ./cmd/xu) || die "xu 编译失败"
+  BINARY_DIR="$TMP"
+  info "编译完成: $ver"
+}
 
-# ---- keys, config, client bundle ------------------------------------------
-mkdir -p "$CONF_DIR"
-chmod 0700 "$CONF_DIR"
-# Run keygen when there is no config yet, on --rotate-keys, or when an older
-# config (v0.2.0) has no psk field yet (v0.3.0 requires a PSK). keygen keeps
-# existing certificates and, on upgrade, generates a new psk and bundle.
-if [ ! -f "$CONF_DIR/config.json" ] || [ "$ROTATE_KEYS" = 1 ] || ! grep -q '"psk"' "$CONF_DIR/config.json"; then
-  log "generating certificates, config and client bundle (xuone-keygen)"
-  kg_args=(-dir "$CONF_DIR" -port "$PORT" -socks "$SOCKS")
-  [ -n "$LISTEN_IP" ] && kg_args+=(-listen "$LISTEN_IP")
-  [ "$ROTATE_KEYS" = 1 ] && kg_args+=(-force)
-  out="$("$BIN_DIR/xuone-keygen" "${kg_args[@]}")"
-  printf '%s\n' "$out" > "$CONF_DIR/keygen.out"
-  chmod 0600 "$CONF_DIR/keygen.out"
-  printf '%s\n' "$out"
+# ---------- 获取二进制 ----------
+if [ -n "$BINARY_DIR" ]; then
+  [ -f "$BINARY_DIR/xuone-server-linux-$ARCH" ] || die "缺少 $BINARY_DIR/xuone-server-linux-$ARCH"
+  [ -f "$BINARY_DIR/xu-linux-$ARCH" ] || die "缺少 $BINARY_DIR/xu-linux-$ARCH"
+  info "使用本地二进制目录: $BINARY_DIR"
+elif [ "$SOURCE_MODE" = 1 ]; then
+  build_from_source "$SOURCE_DIR"
 else
-  log "kept existing $CONF_DIR/config.json and certificates (use --rotate-keys to regenerate)"
+  info "查询最新 Release..."
+  [ -n "$XUONE_VER" ] || XUONE_VER="$(latest_ver "$REPO_ONE")"
+  [ -n "$XU_VER" ] || XU_VER="$(latest_ver "$REPO_XU")"
+  REL_OK=0
+  if [ -n "$XUONE_VER" ] && [ -n "$XU_VER" ]; then
+    info "Xu-One $XUONE_VER / Xu $XU_VER"
+    if fetch_gh "$REPO_ONE" "releases/download/$XUONE_VER/xuone-server-linux-$ARCH" "$TMP/xuone-server-linux-$ARCH" \
+       && fetch_gh "$REPO_XU" "releases/download/$XU_VER/xu-linux-$ARCH.zip" "$TMP/xu.zip"; then
+      command -v unzip >/dev/null 2>&1 || {
+        if command -v apt-get >/dev/null 2>&1; then apt-get install -y -qq unzip
+        elif command -v dnf >/dev/null 2>&1; then dnf install -y -q unzip
+        elif command -v yum >/dev/null 2>&1; then yum install -y -q unzip; fi
+      }
+      if unzip -q -o "$TMP/xu.zip" -d "$TMP/xupkg"; then
+        found="$(find "$TMP/xupkg" -name "xu-linux-$ARCH" -o -name "xu" | head -1)"
+        if [ -n "$found" ]; then install -m 0755 "$found" "$TMP/xu-linux-$ARCH"; REL_OK=1; fi
+      fi
+    fi
+  fi
+  if [ "$REL_OK" = 1 ]; then
+    BINARY_DIR="$TMP"
+    info "Release 下载完成"
+  else
+    warn "Release 不可用（v0.6.x 可能尚未发布），回退源码编译..."
+    build_from_source ""
+  fi
 fi
-[ -f "$CONF_DIR/config.json" ] || die "keygen did not produce $CONF_DIR/config.json"
 
-# ---- kernel RST suppression ------------------------------------------------
-# The real TCP stack on the server has no socket on $PORT, so it answers every
-# tunnel packet with a RST. xuone ignores RSTs, but dropping them keeps the
-# wire clean and avoids "connection refused" resets from middleboxes.
-cat > "$CONF_DIR/firewall.sh" <<EOF
+# ---------- 安装二进制（先备份旧版） ----------
+mkdir -p "$CONF_ONE" "$CONF_XU" "$BIN_DIR"
+chmod 0700 "$CONF_ONE" "$CONF_XU"
+for b in xuone-server xu; do
+  if [ -x "$BIN_DIR/$b" ]; then
+    cp -a "$BIN_DIR/$b" "$BIN_DIR/$b.bak.$(ts)"
+  fi
+done
+install -m 0755 "$BINARY_DIR/xuone-server-linux-$ARCH" "$BIN_DIR/xuone-server"
+install -m 0755 "$BINARY_DIR/xu-linux-$ARCH" "$BIN_DIR/xu"
+"$BIN_DIR/xuone-server" --version > "$CONF_ONE/version" 2>/dev/null || true
+"$BIN_DIR/xu" version > "$CONF_XU/version" 2>/dev/null || true
+info "已安装: $(installed_one_ver) / $(installed_xu_ver)"
+
+# ---------- 配置（已有则保留，升级不动 PSK/端口） ----------
+if [ -f "$CONF_ONE/kcp.yaml" ]; then
+  info "保留现有 $CONF_ONE/kcp.yaml（升级不改 PSK/端口）"
+  CUR_PORT_ONE="$(sed -n 's/^listen_addr: *".*:\([0-9]*\)"$/\1/p' "$CONF_ONE/kcp.yaml" | head -1)"
+  [ -n "$CUR_PORT_ONE" ] && XUONE_PORT="$CUR_PORT_ONE"
+else
+  PSK_ONE="${XUONE_PSK:-$(rand_psk)}"
+  umask 077
+  cat > "$CONF_ONE/kcp.yaml" <<EOF
+# Xu-One TCP 服务端（移植 kcp-over-tcp v1.6.1 引擎）
+mode: server
+psk: "$PSK_ONE"
+cipher: aes-128-gcm
+listen_addr: "[::]:$XUONE_PORT"
+share_port: false
+verify_checksum: true
+pending_limit: 4096
+pending_timeout: 5s
+session_timeout: 90s
+tls:
+  enabled: true
+  server_names:
+    - "www.microsoft.com"
+  fallback_addr: ""
+kcp:
+  mode: brutal
+  mtu: 1350
+  sndwnd: 4096
+  rcvwnd: 4096
+  data_shards: 0
+  parity_shards: 0
+  auto_fec: false
+  bandwidth_mbps: $XUONE_MBPS
+  max_bandwidth_mbps: $XUONE_MBPS
+  auto_tune: true
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
+EOF
+  chmod 0600 "$CONF_ONE/kcp.yaml"
+  info "生成 $CONF_ONE/kcp.yaml (TCP $XUONE_PORT)"
+fi
+
+if [ -f "$CONF_XU/server.yaml" ]; then
+  info "保留现有 $CONF_XU/server.yaml（升级不改 PSK/端口）"
+  CUR_PORT_XU="$(sed -n 's/^listen: *".*:\([0-9]*\)"$/\1/p' "$CONF_XU/server.yaml" | head -1)"
+  [ -n "$CUR_PORT_XU" ] && XU_PORT="$CUR_PORT_XU"
+else
+  PSK_XU="${XU_PSK:-$(rand_psk)}"
+  umask 077
+  {
+    echo "# Xu UDP 服务端（QUIC + 自适应拥塞控制）"
+    echo "listen: \"[::]:$XU_PORT\""
+    echo "psk: \"$PSK_XU\""
+    echo "auth_window: 30"
+    echo "dial_timeout: 10"
+    echo "cc: $XU_CC"
+    [ "$XU_CC" = brutal ] && echo "down_mbps: ${XU_MBPS:-40}"
+    echo "transport: $XU_TRANSPORT"
+  } > "$CONF_XU/server.yaml"
+  chmod 0600 "$CONF_XU/server.yaml"
+  info "生成 $CONF_XU/server.yaml (UDP $XU_PORT)"
+fi
+
+# ---------- RST 抑制（FakeTCP 必需） ----------
+cat > "$CONF_ONE/firewall.sh" <<EOF
 #!/bin/sh
-# Xu-One: drop kernel-generated TCP RST packets whose source port is the
-# fake-TCP port. Undo with: $CONF_DIR/firewall.sh down
-PORT=$PORT
+# Xu-One: 丢弃内核为 FakeTCP 端口生成的 TCP RST。撤销: $CONF_ONE/firewall.sh down
+PORT=$XUONE_PORT
 apply() {
   for t in iptables ip6tables; do
     command -v "\$t" >/dev/null 2>&1 || continue
-    "\$t" -w 5 -C OUTPUT -p tcp --sport "\$PORT" --tcp-flags RST RST -j DROP 2>/dev/null || \\
+    "\$t" -w 5 -C OUTPUT -p tcp --sport "\$PORT" --tcp-flags RST RST -j DROP 2>/dev/null || \
       "\$t" -w 5 -I OUTPUT -p tcp --sport "\$PORT" --tcp-flags RST RST -j DROP
   done
 }
@@ -172,18 +372,17 @@ remove() {
   done
 }
 case "\$1" in
-  up)   apply ;;
+  up) apply ;;
   down) remove ;;
-  *)    echo "usage: \$0 up|down" >&2; exit 2 ;;
+  *) echo "usage: \$0 up|down" >&2; exit 2 ;;
 esac
 EOF
-chmod 0755 "$CONF_DIR/firewall.sh"
+chmod 0755 "$CONF_ONE/firewall.sh"
 
-if [ "$NO_FIREWALL" = 0 ]; then
-  cat > "$UNIT_DIR/$FW_SERVICE.service" <<EOF
+# ---------- systemd ----------
+cat > "$UNIT_DIR/xu-one-firewall.service" <<EOF
 [Unit]
-Description=Xu-One fake-TCP RST suppression (iptables/ip6tables OUTPUT rules)
-Documentation=https://github.com/${REPO}
+Description=Xu-One FakeTCP RST suppression (iptables/ip6tables OUTPUT)
 DefaultDependencies=no
 After=network-pre.target
 Before=network.target
@@ -191,29 +390,27 @@ Before=network.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=$CONF_DIR/firewall.sh up
-ExecStop=$CONF_DIR/firewall.sh down
+ExecStart=$CONF_ONE/firewall.sh up
+ExecStop=$CONF_ONE/firewall.sh down
 
 [Install]
 WantedBy=multi-user.target
 EOF
-fi
 
-cat > "$UNIT_DIR/$SERVICE.service" <<EOF
+cat > "$UNIT_DIR/xu-one.service" <<EOF
 [Unit]
-Description=Xu-One server (SOCKS5 over FakeTCP + KCP + TLS 1.3)
-Documentation=https://github.com/${REPO}
-After=network-online.target
+Description=Xu-One TCP server (FakeTCP + KCP brutal + TLS camouflage)
+Documentation=https://github.com/$REPO_ONE
+After=network-online.target xu-one-firewall.service
 Wants=network-online.target
-ConditionPathExists=$CONF_DIR/config.json
+ConditionPathExists=$CONF_ONE/kcp.yaml
 
 [Service]
 Type=simple
-ExecStart=$BIN_DIR/xuone-server -config $CONF_DIR/config.json
+ExecStart=$BIN_DIR/xuone-server -config $CONF_ONE/kcp.yaml
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
-# root keeps CAP_NET_RAW for the raw ip6:tcp/ip4:tcp socket
 User=root
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -223,7 +420,8 @@ ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictNamespaces=true
 LockPersonality=true
-RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+# AF_PACKET: 移植引擎的纯 Go Linux 抓包后端需要
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX AF_PACKET
 StandardOutput=journal
 StandardError=journal
 
@@ -231,44 +429,150 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
+cat > "$UNIT_DIR/xu.service" <<EOF
+[Unit]
+Description=Xu QUIC tunnel server (UDP)
+Documentation=https://github.com/$REPO_XU
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=$CONF_XU/server.yaml
+
+[Service]
+ExecStart=$BIN_DIR/xu server -c $CONF_XU/server.yaml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=$CONF_XU
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 systemctl daemon-reload
 if [ "$NO_FIREWALL" = 0 ]; then
-  systemctl enable --now "$FW_SERVICE"
+  systemctl enable --now xu-one-firewall >/dev/null 2>&1
 fi
-systemctl enable "$SERVICE" >/dev/null 2>&1 || true
-systemctl restart "$SERVICE"
+systemctl enable xu-one xu >/dev/null 2>&1
+systemctl restart xu-one xu
 
+# ---------- 本机防火墙放行（存在才动；云安全组需另行放行） ----------
+if [ "$NO_FIREWALL" = 0 ]; then
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow "$XUONE_PORT/tcp" comment "xu-one FakeTCP" >/dev/null && info "ufw 放行 TCP $XUONE_PORT"
+    ufw allow "$XU_PORT/udp" comment "xu QUIC" >/dev/null && info "ufw 放行 UDP $XU_PORT"
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state 2>/dev/null | grep -q running; then
+    firewall-cmd --permanent --add-port="$XUONE_PORT/tcp" >/dev/null
+    firewall-cmd --permanent --add-port="$XU_PORT/udp" >/dev/null
+    firewall-cmd --reload >/dev/null
+    info "firewalld 放行 TCP $XUONE_PORT / UDP $XU_PORT"
+  fi
+  if command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -q "hook input"; then
+    nft add rule inet filter input tcp dport "$XUONE_PORT" accept 2>/dev/null || true
+    nft add rule inet filter input udp dport "$XU_PORT" accept 2>/dev/null || true
+  fi
+fi
+
+# ---------- 验证 ----------
 sleep 2
-if ! systemctl is-active --quiet "$SERVICE"; then
-  log "service failed to start; last journal lines:"
-  journalctl -u "$SERVICE" -n 30 --no-pager || true
-  die "$SERVICE is not active"
-fi
-log "service $SERVICE is active"
+systemctl is-active --quiet xu-one || { journalctl -u xu-one -n 30 --no-pager || true; die "xu-one 启动失败"; }
+systemctl is-active --quiet xu || { journalctl -u xu -n 30 --no-pager || true; die "xu 启动失败"; }
+info "两个服务均已 active"
+ss -ulnp 2>/dev/null | grep -q ":$XU_PORT" || warn "UDP $XU_PORT 检测异常，请查看 journalctl -u xu"
 
-BUNDLE="$(cat "$CONF_DIR/client-bundle.txt")"
-SERVER_LISTEN="$(sed -n 's/^server_listen=//p' "$CONF_DIR/keygen.out" 2>/dev/null || true)"
+# ---------- 客户端配置包 ----------
+PSK_ONE="$(sed -n 's/^psk: *"\(.*\)"$/\1/p' "$CONF_ONE/kcp.yaml" | head -1)"
+PSK_XU="$(sed -n 's/^psk: *"\(.*\)"$/\1/p' "$CONF_XU/server.yaml" | head -1)"
+if [ -z "$XU_ADDR" ]; then
+  V6="$(fetch_text https://api64.ipify.org 2>/dev/null || true)"
+  V4="$(fetch_text https://api.ipify.org 2>/dev/null || true)"
+  case "$V6" in *:*) XU_ADDR="[$V6]" ;; *) XU_ADDR="${V4:-SERVER_IP}" ;; esac
+fi
+
+mkdir -p "$BUNDLE_DIR"
+chmod 0700 "$BUNDLE_DIR"
+umask 077
+cat > "$BUNDLE_DIR/kcp.yaml" <<EOF
+# Xu-One TCP 客户端配置 -> 放到 C:\Program Files\XuOne-2\kcp.yaml
+mode: client
+psk: "$PSK_ONE"
+cipher: aes-128-gcm
+server_addr: "$XU_ADDR:$XUONE_PORT"
+verify_checksum: true
+keepalive_interval: 20s
+session_timeout: 90s
+conn_num: 1
+stripe_conns: auto
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  alpn: ["h2", "http/1.1"]
+  fingerprint: chrome
+kcp:
+  mode: brutal
+  mtu: 1350
+  sndwnd: 4096
+  rcvwnd: 4096
+  data_shards: 0
+  parity_shards: 0
+  auto_fec: false
+  bandwidth_mbps: $XUONE_MBPS
+  max_bandwidth_mbps: $XUONE_MBPS
+  auto_tune: true
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
+socks5:
+  listen: "127.0.0.1:1081"
+EOF
+
+cat > "$BUNDLE_DIR/xu-client.yaml" <<EOF
+# Xu UDP 客户端配置 -> 放到 C:\Program Files\XuOne-2\xu-client.yaml
+server: "$XU_ADDR:$XU_PORT"
+psk: "$PSK_XU"
+sni: "xu"
+insecure: true
+socks5: "127.0.0.1:10808"
+auth_window: 30
+cc: $XU_CC
+transport: $XU_TRANSPORT
+EOF
+
+cat > "$BUNDLE_DIR/README.txt" <<EOF
+Windows 客户端一键安装/升级:
+1. 新建文件夹, 放入 onekey-windows.bat (仓库 scripts/onekey-windows.bat)
+2. 在同目录建 client-configs\ 子文件夹, 放入本目录的 kcp.yaml 与 xu-client.yaml
+3. 双击 onekey-windows.bat (自动请求管理员权限)
+   - TCP 客户端需要 Npcap (https://npcap.com/#download)
+   - UDP 客户端零驱动依赖
+4. FlClash 里添加两个 SOCKS5 节点: 127.0.0.1:1081 (TCP) / 127.0.0.1:10808 (UDP)
+
+服务器管理:
+  systemctl status xu-one xu
+  journalctl -u xu-one -u xu -f
+  bash install-server.sh status | bundle | uninstall
+EOF
+chmod 0600 "$BUNDLE_DIR"/*.yaml
 
 cat <<EOF
 
-==================== Xu-One server is up ====================
-server        : ${SERVER_LISTEN:-see $CONF_DIR/config.json}
-service       : systemctl status $SERVICE   |   journalctl -u $SERVICE -f
-config dir    : $CONF_DIR   (server.key / client.key are secret, mode 0600)
-bundle file   : $CONF_DIR/client-bundle.txt
+$(echo -e "${GREEN}================ Xu-One 双协议服务端安装完成 ================${PLAIN}")
+Xu-One TCP : [::]:$XUONE_PORT  (FakeTCP+KCP brutal ${XUONE_MBPS}Mbps auto_tune, TLS 伪装)
+Xu     UDP : [::]:$XU_PORT  (QUIC cc=$XU_CC transport=$XU_TRANSPORT)
+客户端地址 : $XU_ADDR
+服务       : xu-one.service / xu.service  (均 active, 开机自启)
 
---- Windows client one-click install (Administrator PowerShell) ---
-irm https://raw.githubusercontent.com/${REPO}/main/scripts/install-client.ps1 -OutFile \$env:TEMP\\install-client.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File \$env:TEMP\\install-client.ps1 -Bundle "$BUNDLE"
+--- 客户端配置 1/2: Xu-One TCP (kcp.yaml, SOCKS5 127.0.0.1:1081) ---
+$(cat "$BUNDLE_DIR/kcp.yaml")
 
---- cloud firewall ---
-Make sure TCP port $PORT inbound is allowed from the internet (the raw socket
-does not show up in "ss -ltn"; that is expected). Also allow UDP port $PORT
-if your provider filters UDP by default (Xu-One sends over raw TCP, not UDP).
+--- 客户端配置 2/2: Xu UDP (xu-client.yaml, SOCKS5 127.0.0.1:10808) ---
+$(cat "$BUNDLE_DIR/xu-client.yaml")
 
---- undo ---
-bash install-server.sh --uninstall           # stop service, remove units, rules, binaries, keep $CONF_DIR
-bash install-server.sh --uninstall --purge   # also delete $CONF_DIR (keys, config, bundle)
-$CONF_DIR/firewall.sh down                   # remove the OUTPUT RST-drop rules only
-============================================================
+$(echo -e "${YELLOW}云安全组请放行: TCP $XUONE_PORT + UDP $XU_PORT${PLAIN}")
+客户端配置包: $BUNDLE_DIR (含 PSK, 权限 600, 请勿外传)
+重新打印: bash install-server.sh bundle
+卸载:     bash install-server.sh uninstall [--purge]
+$(echo -e "${GREEN}=============================================================${PLAIN}")
 EOF
