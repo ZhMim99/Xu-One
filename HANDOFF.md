@@ -2,6 +2,30 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0. v0.5.0-test1 当前测试版（2026-12-24）
+
+- 构建来源：源码与 `8bab439` 一致（仅额外包含 HANDOFF 文档提交）；未新增性能代码改动。
+- 版本号：客户端/服务端均为 `v0.5.0-test1`（`--version` 可查）。
+- 配置：`inflight_budget=true`、`inflight_budget_alpha=0.95`、`inflight_idle_window=32`、`post_limiter_catchup_ms=0`（补发关闭）；其余参数与第 1 节一致，端口仍为 4000。
+- 构建命令：
+  - Windows 客户端：`GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.5.0-test1" -o dist\xuone-client-v0.5.0-test1.exe .\cmd\xuone-client`
+  - Linux 服务端：`GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.5.0-test1" -o dist/xuone-server-v0.5.0-test1-linux-amd64 ./cmd/xuone-server`
+- 二进制：
+  - 客户端：`C:\Program Files\XuOne-2\xuone-client.exe`，8,066,560 bytes，SHA-256 `946ab203ebb8586b4f2c264258ef232b5907d52820f7f6fa4c9491f0a29518be`
+  - 服务端（AWS）：`/usr/local/bin/xuone-server`，8,609,976 bytes，SHA-256 `ea57ceb108fd8fab0c88e97659676662f13d6ff3e7d330f10851b13a7eb4ee69`
+- 旧版备份（AWS）：
+  - `/usr/local/bin/xuone-server.pre-v0.5.0-test1.bak`（上一版 stage6 诊断版，12,441,875 bytes，SHA-256 `95921d433438fc5433feef77881a7b1ab206a38e868ad1a2f040e71d07c2dd39`）
+  - `/etc/xu-one/config.pre-v0.5.0-test1.bak.json`
+- 一步回退：
+  - AWS 服务端：`ssh -6 -p 51557 root@[2406:da10:843f:9f01:bc57:edfe:3ee8:e7db] "/usr/local/bin/rollback-xuone-v0.5.0-test1.sh"`
+  - 脚本内容：恢复 `/usr/local/bin/xuone-server.pre-v0.5.0-test1.bak` 和配置备份，`systemctl daemon-reload && systemctl restart xu-one` 并检查 active。
+  - 本地客户端回退：`Copy-Item "C:\Program Files\XuOne-2\xuone-client.pre-v0.5.0-test1.bak.exe" "C:\Program Files\XuOne-2\xuone-client.exe" -Force`
+- 本次只做连通和单流短测：
+  - `xuone-client v0.5.0-test1` 启动成功，进程正常；通过 SOCKS5 `127.0.0.1:1081` 访问 `https://www.gstatic.com/generate_204` 返回 **204**（0.233s）。
+  - 单流短测：`https://proof.ovh.net/files/100Mb.dat`（经 SOCKS5，15s 上限）：**104,857,600 bytes / 7.476s = 14.03 MB/s**（HTTP 200）。只测一次，未做长测；该结果包含公网 OVH 路径影响，不能直接等同于 AWS 直连源测速。
+- 未改动：端口（仍 4000）、防火墙/iptables、其他协议、SGLite；临时源服务保持停止，18080 不监听。
+- `FlClash` 保持运行未关闭；本地客户端当前使用 v0.5.0-test1 并已启动。
+
 ## 1. 当前代码与配置
 
 - 项目目录：`E:\ai\Xu-one\Xu-One`
@@ -47,21 +71,22 @@ Environment=XU_DIAG_HTTP=127.0.0.1:19090
 
 - 目录：`C:\Program Files\XuOne-2`
 - `config.json` 关键公开项：server 端口 4000；`mtu=1200`、`kcp_window=4096`、`kcp_send_window=1536`、`fec_parity=0`、`tx_rate_kbps=0`；SOCKS `127.0.0.1:1081`。
-- 当前 `xuone-client.exe` 为诊断构建（11,560,448 bytes）；诊断 HTTP 为 `127.0.0.1:19091`（仅手动启动时通过环境变量设置）。
+- 当前 `xuone-client.exe` 为 v0.5.0-test1 测试版（8,066,560 bytes，来源 `dist\xuone-client-v0.5.0-test1.exe`），当前已启动。
 - 本地客户端备份（同目录）：
-  - `xuone-client.stage2prod.bak.exe` / `xuone-client.stage2prod.bak2.exe`
-  - `xuone-client.preackfix.bak.exe`、`xuone-client.prechunkfix.bak.exe`、`xuone-client.prepreshaper.bak.exe`、`xuone-client.prev.exe`、`xuone-client.v033.bak.exe`、`xuone-client.v040.bak.exe`
+  - `/v0.5.0-test1` 回退：`xuone-client.pre-v0.5.0-test1.bak.exe`（上一诊断版，11,560,448 bytes）
+  - 历史备份：`xuone-client.stage2prod.bak.exe` / `xuone-client.stage2prod.bak2.exe`、`xuone-client.preackfix.bak.exe`、`xuone-client.prechunkfix.bak.exe`、`xuone-client.prepreshaper.bak.exe`、`xuone-client.prev.exe`、`xuone-client.v033.bak.exe`、`xuone-client.v040.bak.exe`
 - 本地 `FlClash` / `FlClashCore` / `clash-verge-service` 一直运行，未关闭；测试期间未修改其配置。
 - 计划任务 `XuOneClient2` 当前为停止/Ready 状态；本地诊断 `xuone-client` 测试进程已停止。
 
 ## 2. AWS 部署、备份与回退
 
 - 当前服务：`xu-one.service` active。
-- 当前部署二进制：`/usr/local/bin/xuone-server`
-  - 来源：`/tmp/xuone-server.stage6`
-  - 大小：12,441,875 bytes
-  - SHA-256：`95921d433438fc5433feef77881a7b1ab206a38e868ad1a2f040e71d07c2dd39`
-  - 对应代码：`8bab439`（构建后未再改动项目源码）
+- 当前部署二进制：`/usr/local/bin/xuone-server`（v0.5.0-test1）
+  - 来源：`dist/xuone-server-v0.5.0-test1-linux-amd64`（AWS 临时上传路径 `/tmp/xuone-server-v0.5.0-test1-linux-amd64`）
+  - 大小：8,609,976 bytes
+  - SHA-256：`ea57ceb108fd8fab0c88e97659676662f13d6ff3e7d330f10851b13a7eb4ee69`
+  - 对应代码：`8bab439`
+- 上一版（stage6 诊断版）现为回退备份 `/usr/local/bin/xuone-server.pre-v0.5.0-test1.bak`，12,441,875 bytes。
 - 主要 AWS 备份：
   - 生产二进制：`/usr/local/bin/xuone-server.v041prod.bak`
   - 生产配置：`/etc/xu-one/config.v041prod.bak.json`
