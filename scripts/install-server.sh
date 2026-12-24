@@ -254,12 +254,16 @@ elif [ "$SOURCE_MODE" = 1 ]; then
 else
   info "查询最新 Release..."
   [ -n "$XUONE_VER" ] || XUONE_VER="$(latest_ver "$REPO_ONE")"
-  [ -n "$XU_VER" ] || XU_VER="$(latest_ver "$REPO_XU")"
   REL_OK=0
-  if [ -n "$XUONE_VER" ] && [ -n "$XU_VER" ]; then
-    info "Xu-One $XUONE_VER / Xu $XU_VER"
-    if fetch_gh "$REPO_ONE" "releases/download/$XUONE_VER/xuone-server-linux-$ARCH" "$TMP/xuone-server-linux-$ARCH" \
-       && fetch_gh "$REPO_XU" "releases/download/$XU_VER/xu-linux-$ARCH.zip" "$TMP/xu.zip"; then
+  if [ -n "$XUONE_VER" ]; then
+    info "Xu-One $XUONE_VER"
+    if fetch_gh "$REPO_ONE" "releases/download/$XUONE_VER/xuone-server-linux-$ARCH" "$TMP/xuone-server-linux-$ARCH"; then
+      # xu 优先取 Xu-One 自己的 Release 资产（= 本仓库 xu/ fork 的构建，含 UDP 修复）；
+      # 老 Release 没有该资产时回退到上游 Xu 仓库的 Release。
+      if ! fetch_gh "$REPO_ONE" "releases/download/$XUONE_VER/xu-linux-$ARCH.zip" "$TMP/xu.zip"; then
+        [ -n "$XU_VER" ] || XU_VER="$(latest_ver "$REPO_XU")"
+        [ -n "$XU_VER" ] && fetch_gh "$REPO_XU" "releases/download/$XU_VER/xu-linux-$ARCH.zip" "$TMP/xu.zip"
+      fi
       command -v unzip >/dev/null 2>&1 || {
         if command -v apt-get >/dev/null 2>&1; then apt-get install -y -qq unzip
         elif command -v dnf >/dev/null 2>&1; then dnf install -y -q unzip

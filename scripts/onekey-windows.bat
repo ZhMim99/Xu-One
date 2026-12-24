@@ -145,14 +145,16 @@ if (-not $LocalOnly -and -not $DryRun) {
     } else { Warn '  无法查询 Xu-One 最新 Release, 保留现有版本' }
   }
   if (-not $UdpZip -and -not $UdpExe) {
-    $tag = Get-LatestTag 'ZhMim99/Xu'
-    if ($tag) {
-      Info ('  下载 Xu ' + $tag + ' 客户端...')
+    $got = $false
+    # 优先取 Xu-One 自己 Release 的 xu（= 本仓库 xu/ fork 构建，含修复）；老 Release 没资产时回退上游 Xu
+    $tagOne = Get-LatestTag 'ZhMim99/Xu-One'
+    if ($tagOne) {
+      Info ('  下载 Xu ' + $tagOne + ' 客户端 (Xu-One Release)...')
       $d = Join-Path $Work 'xu-windows-amd64.zip'
-      $u = 'https://github.com/ZhMim99/Xu/releases/download/' + $tag + '/xu-windows-amd64.zip'
+      $u = 'https://github.com/ZhMim99/Xu-One/releases/download/' + $tagOne + '/xu-windows-amd64.zip'
       if (Download $u $d) {
         $sums = Join-Path $Work 'SHA256SUMS.txt'
-        $su = 'https://github.com/ZhMim99/Xu/releases/download/' + $tag + '/SHA256SUMS.txt'
+        $su = 'https://github.com/ZhMim99/Xu-One/releases/download/' + $tagOne + '/SHA256SUMS.txt'
         if (Download $su $sums) {
           $sumLine = Select-String -Path $sums -Pattern 'xu-windows-amd64\.zip' | Select-Object -First 1
           if ($sumLine) {
@@ -163,8 +165,31 @@ if (-not $LocalOnly -and -not $DryRun) {
           } else { Warn '  校验文件中无本包记录, 跳过校验' }
         } else { Warn '  SHA256SUMS 下载失败, 跳过校验' }
         $UdpZip = $d
-      } else { Warn '  Xu Release 下载失败, 保留现有版本' }
-    } else { Warn '  无法查询 Xu 最新 Release, 保留现有版本' }
+        $got = $true
+      }
+    }
+    if (-not $got) {
+      $tag = Get-LatestTag 'ZhMim99/Xu'
+      if ($tag) {
+        Info ('  下载 Xu ' + $tag + ' 客户端...')
+        $d = Join-Path $Work 'xu-windows-amd64.zip'
+        $u = 'https://github.com/ZhMim99/Xu/releases/download/' + $tag + '/xu-windows-amd64.zip'
+        if (Download $u $d) {
+          $sums = Join-Path $Work 'SHA256SUMS.txt'
+          $su = 'https://github.com/ZhMim99/Xu/releases/download/' + $tag + '/SHA256SUMS.txt'
+          if (Download $su $sums) {
+            $sumLine = Select-String -Path $sums -Pattern 'xu-windows-amd64\.zip' | Select-Object -First 1
+            if ($sumLine) {
+              $expect = $sumLine.Line.Split(' ')[0]
+              $actual = Get-Sha256 $d
+              if ($expect -ne $actual) { Die ('Xu 安装包 SHA256 不匹配: ' + $actual) }
+              Info '  SHA256 校验通过'
+            } else { Warn '  校验文件中无本包记录, 跳过校验' }
+          } else { Warn '  SHA256SUMS 下载失败, 跳过校验' }
+          $UdpZip = $d
+        } else { Warn '  Xu Release 下载失败, 保留现有版本' }
+      } else { Warn '  无法查询 Xu 最新 Release, 保留现有版本' }
+    }
   }
 }
 if ($UdpZip -and -not $DryRun) {

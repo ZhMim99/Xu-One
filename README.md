@@ -1,6 +1,8 @@
 # Xu-One
 
-> **v0.7.0 当前版本说明**：v0.7.0 在 v0.6.1 的 TCP 主链路（移植 kcp-over-tcp v1.6.1）基础上，合并了自研 UDP 项目 [Xu](https://github.com/ZhMim99/Xu) v0.7.2，形成 TCP + UDP 双协议（详见下方"双协议一键安装"）；TCP 引擎参数与 v0.6.1 相同。
+> **v0.7.1 版本说明**：修复 UDP（udpfec）卡死（cwnd 失控 / 流控窗口泄漏 / 坏通道回退），xu 更新为 0.7.3-xuone.1，详见 `docs/releases/v0.7.1.md`。
+>
+> **v0.7.0 版本说明**：v0.7.0 在 v0.6.1 的 TCP 主链路（移植 kcp-over-tcp v1.6.1）基础上，合并了自研 UDP 项目 [Xu](https://github.com/ZhMim99/Xu) v0.7.2，形成 TCP + UDP 双协议（详见下方"双协议一键安装"）；TCP 引擎参数与 v0.6.1 相同。
 >
 > **v0.6.1 版本说明**：Xu-One 的数据面已直接移植自 [kcp-over-tcp](https://github.com/filefox/kcp-over-tcp) v1.6.1（AGPL-3.0，详见 `THIRD_PARTY_NOTICES.md` 与 `LICENSE`），以解决此前 v0.4/v0.5 FakeTCP+KCP 路径的实际体感慢、重传高的问题。当前核心链路为：**本机 SOCKS5 → smux v2 连接池 → KCP brutal（kcp-over-tcp fork）→ TLS 1.3 伪装 + AEAD → 有状态 FakeTCP（Linux AF_PACKET / Windows Npcap）→ 服务端 → 目标站点**。
 >

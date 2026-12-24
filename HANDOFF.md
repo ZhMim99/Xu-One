@@ -2,6 +2,14 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.0000000 2026-12-24 夜：发布 v0.7.1 + 一键脚本改用自家 Release 的 xu + git 免弹窗
+
+- **v0.7.1**（tag 指向本提交）：发布说明 docs/releases/v0.7.1.md；xu 内置 fork = 0.7.3-xuone.1（含 cwnd 上限、FEC watchdog、socket 缓冲、流控泄漏修复）；xuone-server 主链路未改。
+- `scripts/install-server.sh`：Release 下载时 xu 优先取 Xu-One 自己 Release 的 `xu-linux-<arch>.zip`（= 本仓库 xu/ fork 构建），老 Release 没该资产时才回退 ZhMim99/Xu 上游。
+- `scripts/onekey-windows.bat`：同样优先从 Xu-One Release 下 `xu-windows-amd64.zip`（带 SHA256SUMS 校验），失败回退上游 Xu；本地 `C:\Users\Administrator\xuone-upgrade\onekey-windows.bat` 需同步 copy。
+- **GitHub 账号选择弹窗**：Windows 凭据管理器里有两条 GitHub 凭据（`git:https://github.com` 与 `git:https://x-access-token@github.com`），GCM 每次要手动选账号。已在该仓库 `.git/config` 里：`credential.helper` 先设空值（reset 掉 global 的 manager），再 `store --file=C:/Users/Administrator/.config/xuone-git-credentials`（内容 `https://ZhMim99:<token>@github.com`，由 gh-token 写入，位于用户目录非仓库）。
+- 管理注意：该凭据文件为明文 token（与 %TEMP%\xu-ssh\gh-token.txt 同级敏感），勿提交/外传。
+
 ## 0.000000 2026-12-24 深夜：udpfec 二次卡死根因 —— QUIC 连接级流控窗口泄漏（已修，用户确认"长时间拖动不再卡了"）
 
 **现象（18:22 / 18:26 两次复现，均在切 udpfec 后一段时间）**：watchdog 不报静默（DATAGRAM echo 一直正常），但新连接 15s `deadline exceeded`。
