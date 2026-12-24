@@ -126,8 +126,14 @@ fetch_gh(){ # fetch_gh <repo> <path> <dest>
   done < <(gh_urls "$1" "$2")
   return 1
 }
-latest_ver(){ # latest_ver <repo>
+latest_ver(){ # latest_ver <repo>，不依赖 API（避免匿名限流）
   local t=""
+  if [ "$DL" = curl ]; then
+    t=$(curl -s -o /dev/null --connect-timeout 15 -w '%{redirect_url}' "https://github.com/$1/releases/latest" 2>/dev/null | sed -n 's#.*/tag/\([^/]*\)$#\1#p')
+  else
+    t=$(wget -S --spider --timeout=15 "https://github.com/$1/releases/latest" 2>&1 | sed -n 's#.*Location: .*/tag/\([^ ]*\).*#\1#p' | head -1 | tr -d '\r')
+  fi
+  if [ -n "$t" ]; then echo "$t"; return; fi
   t=$(fetch_text "https://api.github.com/repos/$1/releases/latest" 2>/dev/null | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 || true)
   echo "$t"
 }
