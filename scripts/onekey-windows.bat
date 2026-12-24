@@ -10,8 +10,9 @@ rem    next to this bat or in update\ ; otherwise downloads latest
 rem    GitHub Release automatically.
 rem  Configs: put server-generated kcp.yaml / xu-client.yaml into
 rem    client-configs\ ; they are installed with backup of old ones.
-rem  Extra server node: onekey-windows.bat -Node <name>  (reads client-configs-<name>\, uses local 1082/10809,
-rem    creates tasks XuOneClient-<name> / XuOneUdpClient-<name>, adds FlClash nodes xu-<name>-tcp / xu-<name>-udp)
+rem  Extra server node: onekey-windows.bat -Node <name> [-Ssh root@host] [-SshPort 22]
+rem    (configs fetched via ssh from /etc/xu-one/client-bundle, or from client-configs-<name>\;
+rem     uses local 1082/10809, creates tasks XuOneClient-<name>/XuOneUdpClient-<name>, adds FlClash nodes xu-<name>-tcp/udp)
 rem  Switches: -DryRun (plan only)  -LocalOnly (no download)
 rem            -NoSmoke (skip connectivity test)
 rem ============================================================
@@ -130,7 +131,16 @@ function Ensure-Task($name, $exe, $arg){
 $NodeName = $null
 if ($ArgsRaw -match '-Node\s+([A-Za-z0-9_\-]+)') { $NodeName = $Matches[1] }
 if ($NodeName) {
+  # 端口: 未指定时自动取下一个空闲号（扫描已有的 kcp-*.yaml / xu-client-*.yaml 的本地端口）
   $TcpPort = 1082; $UdpPort = 10809
+  foreach($cf in (Get-ChildItem $InstallDir -Filter 'kcp-*.yaml' -File -ErrorAction SilentlyContinue)) {
+    $m = [regex]::Match((Get-Content $cf.FullName -Raw), 'listen:\s*"?127\.0\.0\.1:(\d+)')
+    if ($m.Success -and ([int]$m.Groups[1].Value -ge $TcpPort)) { $TcpPort = [int]$m.Groups[1].Value + 1 }
+  }
+  foreach($cf in (Get-ChildItem $InstallDir -Filter 'xu-client-*.yaml' -File -ErrorAction SilentlyContinue)) {
+    $m = [regex]::Match((Get-Content $cf.FullName -Raw), 'socks5:\s*"?127\.0\.0\.1:(\d+)')
+    if ($m.Success -and ([int]$m.Groups[1].Value -ge $UdpPort)) { $UdpPort = [int]$m.Groups[1].Value + 1 }
+  }
   if ($ArgsRaw -match '-TcpPort\s+(\d+)') { $TcpPort = [int]$Matches[1] }
   if ($ArgsRaw -match '-UdpPort\s+(\d+)') { $UdpPort = [int]$Matches[1] }
   $NTcp    = 'xu-' + $NodeName + '-tcp'
@@ -140,13 +150,27 @@ if ($NodeName) {
   $nTcpCfg  = Join-Path $InstallDir ('kcp-' + $NodeName + '.yaml')
   $nUdpCfg  = Join-Path $InstallDir ('xu-client-' + $NodeName + '.yaml')
   $nCfgSrc  = Join-Path $BatDir ('client-configs-' + $NodeName)
+  # -Ssh root@1.2.3.4 [-SshPort 22]: 直接从服务器 /etc/xu-one/client-bundle 拉两份配置, 不用手动拷
+  $SshTarget = $null; $SshPort = '22'
+  if ($ArgsRaw -match '-Ssh\s+(\S+)') { $SshTarget = $Matches[1] }
+  if ($ArgsRaw -match '-SshPort\s+(\d+)') { $SshPort = $Matches[1] }
   $nTcpLog  = Join-Path $LogDir ('client-' + $NodeName + '.log')
   $nUdpLog  = Join-Path $LogDir ('xu-client-' + $NodeName + '.log')
   $nTcpExe  = Join-Path $InstallDir 'xuone-client.exe'
   $nUdpExe  = Join-Path $InstallDir 'xu.exe'
   Info ('追加节点模式: ' + $NodeName + '  TCP 127.0.0.1:' + $TcpPort + ' / UDP 127.0.0.1:' + $UdpPort)
-  if (-not (Test-Path $nCfgSrc)) { Die ('缺少配置目录 ' + $nCfgSrc + '（把该服务器 client-bundle 里的 kcp.yaml 与 xu-client.yaml 放进去）') }
-  foreach($need in @('kcp.yaml','xu-client.yaml')) {
+  if (-not (Test-Path $nCfgSrc) -and $SshTarget) {
+    if (-not (Get-Command ssh.exe -ErrorAction SilentlyContinue)) { Die ('本机没有 ssh.exe：请把服务器 /etc/xu-one/client-bundle 的 kcp.yaml 与 xu-client.yaml 放到 ' + $nCfgSrc) }
+    Info ('  从 ' + $SshTarget + ' 拉取客户端配置 (按提示输一次 SSH 密码)...')
+    New-Item -ItemType Directory -Force -Path $nCfgSrc | Out-Null
+    foreach($bn in @('kcp.yaml','xu-client.yaml')) {
+      $outFile = Join-Path $nCfgSrc $bn
+      $txt = & ssh.exe -p $SshPort -o StrictHostKeyChecking=accept-new $SshTarget ('cat /etc/xu-one/client-bundle/' + $bn) 2>$null
+      if ($LASTEXITCODE -ne 0 -or -not $txt -or (($txt -join "`n").Length -lt 50)) { Die ('ssh 拉取 ' + $bn + ' 失败（检查地址/密码，或该服务器是否已跑过 install-server.sh）') }
+      [IO.File]::WriteAllText($outFile, (($txt -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    }
+  }
+  if (-not (Test-Path $nCfgSrc)) { Die ('缺少配置目录 ' + $nCfgSrc + '：要么加 -Ssh root@服务器地址 让它自己拉，要么手动放 kcp.yaml 与 xu-client.yaml 进去') }  foreach($need in @('kcp.yaml','xu-client.yaml')) {
     if (-not (Test-Path (Join-Path $nCfgSrc $need))) { Die ('缺少 ' + (Join-Path $nCfgSrc $need)) }
   }
   if (-not (Test-Path $nTcpExe)) { Die '本机还没装 xuone-client.exe：先不带 -Node 跑一次本脚本' }
@@ -241,12 +265,14 @@ if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $Work | Out-Null }
 
 # ---------- 1. 寻找新版二进制 ----------
 Info '[1/7] 寻找安装包...'
-$TcpNew = Find-Local @('xuone-client*.exe')
-$UdpZip = Find-Local @('xu-windows-amd64*.zip')
-$UdpExe = Find-Local @('xu.exe','xu-windows-amd64.exe')
-if ($TcpNew) { Info ('  TCP 本地包: ' + $TcpNew) }
-if ($UdpZip) { Info ('  UDP 本地包: ' + $UdpZip) }
-elseif ($UdpExe) { Info ('  UDP 本地包: ' + $UdpExe) }
+# 本地 update\ 里的包只作为“在线下载失败”时的兜底（以前优先用本地旧包，跑一次就把本机降级成旧版）
+$LocalTcp    = Find-Local @('xuone-client*.exe')
+$LocalUdpZip = Find-Local @('xu-windows-amd64*.zip')
+$LocalUdpExe = Find-Local @('xu.exe','xu-windows-amd64.exe')
+if ($LocalTcp) { Info ('  本地缓存 TCP 包(在线下载失败才用): ' + $LocalTcp) }
+if ($LocalUdpZip) { Info ('  本地缓存 UDP 包(在线下载失败才用): ' + $LocalUdpZip) }
+elseif ($LocalUdpExe) { Info ('  本地缓存 UDP 包(在线下载失败才用): ' + $LocalUdpExe) }
+$TcpNew = $null; $UdpZip = $null; $UdpExe = $null
 
 if (-not $LocalOnly -and -not $DryRun) {
   if (-not $TcpNew) {
@@ -306,6 +332,9 @@ if (-not $LocalOnly -and -not $DryRun) {
     }
   }
 }
+if (-not $TcpNew) { $TcpNew = $LocalTcp }
+if (-not $UdpZip) { $UdpZip = $LocalUdpZip }
+if (-not $UdpExe) { $UdpExe = $LocalUdpExe }
 if ($UdpZip -and -not $DryRun) {
   Expand-Archive -LiteralPath $UdpZip -DestinationPath (Join-Path $Work 'xu') -Force
   $f = Get-ChildItem -Path (Join-Path $Work 'xu') -Recurse -Include 'xu.exe','xu-windows-amd64.exe' -File | Select-Object -First 1
