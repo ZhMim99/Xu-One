@@ -2,6 +2,23 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.00000000000000000 2026-12-25 凌晨 7：自适应定速档 v3 完成（cc: rate + 0 → 自适应，AWS 生效）
+
+- `xu/internal/transport/rate_cc.go` 自适应档定稿（`cc: rate` 且 down_mbps/up_mbps = 0）：
+  - 每 250ms 一个窗口，按 acked/lost 包与 acked 字节统计 delivered；只有“饱和窗口”（本窗口 sent ≥ 0.8×bps）才用 delivered / RTT 判拥塞，下载间隙、请求握手等 app-limited 窗口不调 bps（修掉“下载结束 delivered 骤降 → 误判 down → bps 从 30 一路砍到 12”的锯齿）。
+  - delivered 判据改为 `delivered < sent×0.65`（与实测发送比，而不是与 bps 比）：加速期 sent 领先 delivered 约 1 RTT，旧判据会在每次爬坡末尾误把 bps 砍 15%。
+  - 上行步长 1.06→1.15/250ms（8→26MB/s 约 2.5s）；下行 0.85；连续 down 最多 4 次（`rateAdaptMaxCuts`）后不再往地板砍（线路中断≠拥塞）；非 down 窗口若 delivered > bps 直接抬到 delivered（中断后 1 个窗口回到原速，不再从 1MB/s 慢慢爬）。
+  - 上限 `rateAdaptMaxBps` = 26MB/s（208Mbps，线上 ~232Mbps）。实测 30MB/s（线上 ~268Mbps）会周期性触发线路 UDP 限速：约 10s 内服务器 tx 只有 0.3~0.5MB/s、丢包 20~30%、srtt 线性涨到 8~9s、inflight 顶在 4MiB，然后 ~1s 内恢复；固定 230（=28.75MB/s）也会（2/6 次），24~26MB/s 与固定 208 共 26 次里没再出现。
+- `xu/internal/fecconn/fecconn.go`：新增 `XU_AUTO_DEBUG` gated 的 `xu fec[dbg]` 统计行（每 500ms：groups/s、innerPkts/s、parityPkts/s、冗余倍数、对端报告 loss、m）；仅诊断用，默认关闭。`parityFor` 目标 2% 不变。
+- 实测（AWS，ovh 100MB 单流）：
+  - 自适应@26（10 次）：14.2 / 14.4 / 14.4 / 13.9 / 14.6 / 17.4 / 18.0 / 4.6(源站侧慢，非丢包) / 18.1 / 17.2；稳态日志 delivered=26.0MB/s、loss 0、srtt 62ms。
+  - 自适应@24（10 次）：13.1 / 16.4 / 13.4 / 17.2 / 15.3 / 17.1 / 13.7 / 17.1 / 16.4 / 14.5，无异常。
+  - 自适应@30（16 次）：均值 ~14.5，其中 3 次触发上面的线路限速（5~7MB/s、17~21s）。
+  - 同刻 TCP 主链路（1081）：17.2 / 17.7 / 17.1 / 15.3（另一组 19.1 / 15.0 / 15.7）。
+  - 结论：UDP 自适应档与 TCP 同一档（100MB 小文件都被源站 TCP 慢启动 ~2s 拖低均值；稳态两者都 ~20–26MB/s）。
+- 最终部署：AWS `/etc/xu/server.yaml` = `cc: rate` + `down_mbps: 0`（备份 `/etc/xu/server.yaml.pre-adapt3`）；`XU_AUTO_DEBUG` 已 unset；本机 `xu-client.yaml` = `cc: rate` + `up_mbps: 0` + `transport: udpfec`；`C:\Program Files\XuOne-2\xu.exe` 已是终版；调试任务 XuOneUdpClientDbg 已删除，XuOneUdpClient 正常运行（日志 C:\ProgramData\XuOne\logs\xu-client.log）。
+- 未解决：上面“线路 UDP 限速”现象（30MB/s 档 10s 假死）根因不在本栈（两端 wire 计数、FEC、CC 日志都在诊断里），推测是运营商/云侧对持续 >230Mbps UDP 的限速，已用 26MB/s 上限规避。
+
 ## 0.0000000000000000 2026-12-25 凌晨 6：自适应定速档尝试（失败，已回滚；AWS 回固定 230）
 
 - 新增（未保留）：`cc: rate` + `down_mbps: 0` 自适应档 —— 自建 token-bucket pacer + 每 250ms 按丢包/RTT 的 AIMD（初始 6MB/s、±6%/15%、区间 1–30MB/s、cwnd=2×bps×rtt 封顶 4MiB）。

@@ -6,9 +6,11 @@ package fecconn
 
 import (
 	"encoding/binary"
+	"log"
 	"math"
 	"math/rand/v2"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -56,6 +58,9 @@ type peer struct {
 	rxCount    int
 	lastReport time.Time
 	rxLoss     float64
+	// XU_AUTO_DEBUG 诊断：发送侧组/包计数
+	dbgGroups, dbgInner, dbgParity int
+	dbgLast                        time.Time
 }
 
 type packet struct {
@@ -217,7 +222,8 @@ func (c *Conn) flush(p *peer) {
 		return
 	}
 	p.timer.Stop()
-	if m := parityFor(k, p.loss); m > 0 {
+	m := parityFor(k, p.loss)
+	if m > 0 {
 		size := 0
 		for _, s := range p.cur {
 			size = max(size, len(s))
@@ -235,8 +241,33 @@ func (c *Conn) flush(p *peer) {
 			}
 		}
 	}
+	if os.Getenv("XU_AUTO_DEBUG") != "" {
+		c.fecDebug(p, k, m)
+	}
 	p.cur = nil
 	p.gid++
+}
+
+// fecDebug 在 XU_AUTO_DEBUG 下每 500ms 打印一次发送侧冗余情况。调用方持有 c.mu。
+func (c *Conn) fecDebug(p *peer, k, m int) {
+	now := time.Now()
+	p.dbgGroups++
+	p.dbgInner += k
+	p.dbgParity += m
+	if p.dbgLast.IsZero() {
+		p.dbgLast = now
+		return
+	}
+	dt := now.Sub(p.dbgLast)
+	if dt < 500*time.Millisecond {
+		return
+	}
+	inner := float64(p.dbgInner) / dt.Seconds()
+	par := float64(p.dbgParity) / dt.Seconds()
+	log.Printf("xu fec[dbg]: groups/s=%.0f innerPkts/s=%.0f parityPkts/s=%.0f redundancy=%.2fx loss=%.3f lastM=%d",
+		float64(p.dbgGroups)/dt.Seconds(), inner, par, (inner+par)/inner, p.loss, m)
+	p.dbgGroups, p.dbgInner, p.dbgParity = 0, 0, 0
+	p.dbgLast = now
 }
 
 func (c *Conn) readLoop() {

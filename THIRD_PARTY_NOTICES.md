@@ -70,6 +70,12 @@ work under AGPL-3.0.
     connection stats and per-event logs (stream accepted / request / dial / response errors; off by
     default).
   - `cmd/xu/main.go`: version string `0.7.3-xuone.1`.
+  - `internal/transport/rate_cc.go` (new file) + `internal/transport/quic.go` (`SetCC` `case "rate"`):
+    `cc: rate` congestion control. Fixed mode (`down_mbps`/`up_mbps` > 0) reuses hysteria's brutal pacing
+    with a 4 MiB cwnd cap (`rateCwndCap`); adaptive mode (value 0) is a self-built token-bucket pacer with a
+    250 ms AIMD window driven by delivery rate, queueing RTT and QUIC loss, capped at 26 MB/s.
+  - `internal/fecconn/fecconn.go`: `parityFor` unrecoverable-group target 0.5% → 2% (less parity overhead at
+    5-6% loss); `XU_AUTO_DEBUG`-gated `xu fec[dbg]` send-side counters (off by default).
 - Xu adds a second, independent UDP data path (QUIC + adaptive congestion
   control, SOCKS5 127.0.0.1:10808 by default). It does not replace or modify
   the Xu-One TCP main link (ported kcp-over-tcp engine).
