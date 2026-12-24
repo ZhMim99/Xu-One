@@ -2,7 +2,35 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
-## 0. v0.5.0-test1 当前测试版（2026-12-24）
+## 0. 当前实际部署：v0.4.2-experience 参数对齐档（2026-12-24）
+
+> 本节是线上实际状态；下方 v0.5.0-test1 章节是历史测试版记录，已不在线上运行。
+
+- 二进制仍为 `v0.4.1prod`（客户端/服务端均 `--version` 输出 `xuone-client dev` / `xuone-server dev`），本次只改两端配置，不改代码。
+- AWS 服务端 `/etc/xu-one/config.json` 公开关键项：
+  - `port=4000`、`mtu=1350`、`kcp_window=4096`、`kcp_send_window=4096`、`fec_data=10`、`fec_parity=0`、`auto_fec=false`、`tx_rate_kbps=300000`、`max_sessions=64`。
+  - 不启用 `inflight_budget*` 和 `post_limiter_catchup_ms`。
+  - 启动日志已确认：`fec=1/0 kcp_send=4096 kcp_recv=4096 mtu=1350 ... tx_rate=300000kbps`。
+- 本地客户端 `C:\Program Files\XuOne-2\config.json` 公开关键项：
+  - `mtu=1350`、`kcp_window=4096`、`kcp_send_window=4096`、`fec_data=10`、`fec_parity=0`、`tx_rate_kbps=0`、`socks_listen=127.0.0.1:1081`。
+- 本地客户端由计划任务 `XuOneClient2`（SYSTEM、开机启动、无窗口）运行；当前 `Running`，PID 1884，监听 `127.0.0.1:1081`。不要再直接双击客户端 exe，以免出现 cmd 窗口和多实例。
+  - 停止：`schtasks /End /TN XuOneClient2`
+  - 启动：`schtasks /Run /TN XuOneClient2`
+- 本次备份：
+  - 本地配置：`C:\Program Files\XuOne-2\config.v0.4.1prod.bak.json`
+  - 本地二进制：`C:\Program Files\XuOne-2\xuone-client.v0.4.1prod.bak.exe`
+  - AWS 配置：`/etc/xu-one/config.v0.4.2-experience.pre.bak.json`
+  - AWS 二进制：`/usr/local/bin/xuone-server.v0.4.1prod.bak2`
+- 回退到本次改动前（v0.4.1prod 的 MTU 1200 / 客户端发送窗口 1536 / 服务端发送窗口 3072）：
+  - 本地：`Copy-Item "C:\Program Files\XuOne-2\config.v0.4.1prod.bak.json" "C:\Program Files\XuOne-2\config.json" -Force; schtasks /End /TN XuOneClient2; schtasks /Run /TN XuOneClient2`
+  - AWS：`cp -a /etc/xu-one/config.v0.4.2-experience.pre.bak.json /etc/xu-one/config.json && systemctl restart xu-one && systemctl is-active xu-one`
+- 烟测（经 SOCKS5 127.0.0.1:1081，公网源，不是 AWS 本机源）：
+  - `https://www.gstatic.com/generate_204`：HTTP 204，0.219s。
+  - Cloudflare 50 MB：HTTP 200，2.201s，约 **22.7 MB/s**。
+  - OVH 100 MB：HTTP 200，5.910s，约 **17.7 MB/s**。
+  - 期间 AWS 日志：`rx_dropped=0`、`tx_err=0`，KCP `retrans=346` / 约 12.2 万发送段（约 0.28%）、`lost=12`；只是短烟测，不能替代用户实际浏览/直播体感。
+
+## 0.1 历史：v0.5.0-test1 测试版（2026-12-24，已不在线上）
 
 - 构建来源：源码与 `8bab439` 一致（仅额外包含 HANDOFF 文档提交）；未新增性能代码改动。
 - 版本号：客户端/服务端均为 `v0.5.0-test1`（`--version` 可查）。
