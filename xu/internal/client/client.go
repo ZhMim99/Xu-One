@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"sync"
 	"time"
 
@@ -156,6 +157,22 @@ func (c *Client) connectMode(ctx context.Context, mode string, fec bool) (*quic.
 	return conn, nil
 }
 
+// tunnelStream 在 Close 时同时取消接收方向。
+// quic-go 的 Stream.Close 只关闭发送方向（FIN）；若此时对端还在往这条流发数据，
+// 这些没人读的数据会一直占用连接级 MAX_DATA 窗口（上限 64MB）。Chrome 拖动 seek
+// 会频繁中断连接，被中断的流在服务端还在发视频数据 → 窗口一点点漏光 → 之后整个
+// 连接的所有流都发不出数据（只有不受流控的 DATAGRAM 探测还能通）→ 新连接握手 15s
+// 超时。CancelRead 会发 STOP_SENDING 并 Abandon 该流的接收缓冲、归还流控额度。
+type tunnelStream struct {
+	*quic.Stream
+}
+
+func (t *tunnelStream) Close() error {
+	err := t.Stream.Close()
+	t.Stream.CancelRead(0)
+	return err
+}
+
 // dial 通过隧道打开一条到 addr 的流。CONNECT 握手失败时废弃当前会话并重试一次，
 // 避免“QUIC 连接仍存活、但新流永远没有响应”时把 SOCKS 请求永久卡死。
 func (c *Client) dial(ctx context.Context, addr string) (io.ReadWriteCloser, error) {
@@ -164,12 +181,27 @@ func (c *Client) dial(ctx context.Context, addr string) (io.ReadWriteCloser, err
 		if err != nil {
 			return nil, err
 		}
+		var sid quic.StreamID
+		if qs, ok := st.(*quic.Stream); ok {
+			sid = qs.StreamID()
+			st = &tunnelStream{Stream: qs}
+		}
+		dbg := os.Getenv("XU_AUTO_DEBUG") != ""
+		if dbg {
+			log.Printf("xu dbg: dial %s: stream %d opened", addr, sid)
+		}
 		err = proto.WriteRequest(st, proto.CmdConnect, addr)
+		if dbg {
+			log.Printf("xu dbg: dial %s: stream %d WriteRequest err=%v", addr, sid, err)
+		}
 		var status byte
 		if err == nil {
 			status, err = proto.ReadResponse(st)
 		}
 		if err != nil {
+			if dbg {
+				log.Printf("xu dbg: dial %s: stream %d ReadResponse err=%v", addr, sid, err)
+			}
 			st.Close()
 			if attempt == 0 && c.resetSession(conn) {
 				log.Printf("xu tunnel: %s handshake failed on current session, reconnecting once: %v", addr, err)
@@ -177,8 +209,8 @@ func (c *Client) dial(ctx context.Context, addr string) (io.ReadWriteCloser, err
 			}
 			return nil, fmt.Errorf("tunnel handshake %s: %w", addr, err)
 		}
-		if qs, ok := st.(*quic.Stream); ok {
-			qs.SetDeadline(time.Time{})
+		if ds, ok := st.(interface{ SetDeadline(time.Time) error }); ok {
+			ds.SetDeadline(time.Time{})
 		}
 		if status != proto.StatusOK {
 			st.Close()

@@ -166,11 +166,21 @@ func echoProbes(ctx context.Context, conn *quic.Conn) {
 }
 
 func (s *Server) handleControl(st *quic.Stream, conn *quic.Conn, fec bool) bool {
+	dbg := os.Getenv("XU_AUTO_DEBUG") != ""
+	if dbg {
+		log.Printf("xu dbg: server accept stream %d fec=%v remote=%s", st.StreamID(), fec, conn.RemoteAddr())
+	}
 	st.SetDeadline(time.Now().Add(10 * time.Second))
 	head := make([]byte, 2)
 	if _, err := io.ReadFull(st, head); err != nil {
+		if dbg {
+			log.Printf("xu dbg: server stream %d read head err=%v", st.StreamID(), err)
+		}
 		st.Close()
 		return true
+	}
+	if dbg {
+		log.Printf("xu dbg: server stream %d head ver=%d cmd=%d", st.StreamID(), head[0], head[1])
 	}
 	if head[0] != proto.Version {
 		_ = proto.WriteResponse(st, proto.StatusGeneralFailure)
@@ -200,6 +210,8 @@ func (s *Server) handleControl(st *quic.Stream, conn *quic.Conn, fec bool) bool 
 		return true
 	default:
 		s.handleRW(&prefixStream{Stream: st, r: io.MultiReader(bytes.NewReader(head), st)})
+		// 归还该流任何没人读的接收数据占用的连接级流控额度（与客户端 tunnelStream 对称）。
+		st.CancelRead(0)
 		return true
 	}
 }
@@ -248,6 +260,9 @@ func (s *Server) handleRW(st io.ReadWriteCloser) {
 		ds.SetDeadline(time.Now().Add(10 * time.Second))
 	}
 	cmd, addr, err := proto.ReadRequest(st)
+	if os.Getenv("XU_AUTO_DEBUG") != "" {
+		log.Printf("xu dbg: server handleRW request cmd=%d addr=%q err=%v", cmd, addr, err)
+	}
 	if err != nil || cmd != proto.CmdConnect {
 		proto.WriteResponse(st, proto.StatusCmdNotSupported)
 		return
@@ -256,6 +271,9 @@ func (s *Server) handleRW(st io.ReadWriteCloser) {
 		ds.SetDeadline(time.Time{})
 	}
 	target, err := net.DialTimeout("tcp", addr, s.cfg.DialTimeoutDur())
+	if os.Getenv("XU_AUTO_DEBUG") != "" {
+		log.Printf("xu dbg: server dial %q err=%v", addr, err)
+	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			proto.WriteResponse(st, proto.StatusGeneralFailure)

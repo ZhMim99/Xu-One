@@ -2,6 +2,26 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.000000 2026-12-24 深夜：udpfec 二次卡死根因 —— QUIC 连接级流控窗口泄漏（已修，用户确认"长时间拖动不再卡了"）
+
+**现象（18:22 / 18:26 两次复现，均在切 udpfec 后一段时间）**：watchdog 不报静默（DATAGRAM echo 一直正常），但新连接 15s `deadline exceeded`。
+**18:26 抓到的现场（两端 XU_AUTO_DEBUG）**：
+- 客户端 18:26:42 大流量（recv 362,671）后冻结；18:26:45 起新流 WriteRequest 均成功；
+- 服务端日志：`accept stream 216…` → `head ver=1 cmd=1` → `handleRW request addr="www.gstatic.com:443"` → `dial … err=<nil>` 全部成功，**但服务端 `sent` 从 362,675 起一动不动（每秒 +2 只是 echo/ACK）** → 拨号成功后写回的 2 字节 StatusOK 根本没发出；
+- cwnd=1MiB、lost=0、rtt 59ms（无拥塞/丢包），echoIdle≈939ms（DATAGRAM 正常）。
+
+**根因**：quic-go 的 `Stream.Close()` 只关发送方向（FIN），接收方向仍会把对端后续数据收进缓冲。Chrome 拖动 seek 频繁中断 SOCKS 连接 → xu 只 `Close()` 流 → 服务端还在发的视频数据没人读 → 一直占着**连接级 MAX_DATA 流控额度**（初始 16MB、自动调到上限 64MB）→ 耗尽后该连接上任何 stream 数据（含 2 字节 StatusOK）都发不出；DATAGRAM 不受流控 → echo 正常、watchdog 不报警 → 新流握手 15s 超时 → resetSession 重连（新连接窗口重置）→ "过一会儿又能通" → 循环。
+
+**修复**（xu 0.7.3-xuone.1 第二版）：
+- `internal/client/client.go`：`dial()` 把 `*quic.Stream` 包成 `tunnelStream`，`Close()` = `Stream.Close()` + `CancelRead(0)`（STOP_SENDING + `flowController.Abandon()` 归还额度)。
+- `internal/server/server.go`：`handleRW` 返回后 `st.CancelRead(0)`（对称）。
+- 诊断增强（`XU_AUTO_DEBUG` 门控，默认关）：client dial 事件（stream opened / WriteRequest / ReadResponse err）；server accept / head / handleRW request / dial 事件。
+- 测试：`go test ./internal/client` ok；`go vet` 通过。
+- 部署：AWS `/usr/local/bin/xu` sha256 前缀 `74b293a9a19fa301`（active）；本机 `C:\Program Files\XuOne-2\xu.exe` sha `fc358656465d3765`，任务 18:33:30 重启。
+- 清理：本机 `XuOneUdpClient` 任务 action 已还原（去掉 `XU_AUTO_DEBUG=1` 前缀）；服务端 `systemctl unset-environment XU_AUTO_DEBUG` 并重启（18:33:40）；18:33:46 客户端自动重连，1081/10808 → 204。
+- 用户验证：**"长时间拖动不再卡了"**。
+- 备注：`C:\Users\Administrator\xuone-upgrade\repro` 里的复现脚本/日志可删；v0.7.0 Release 资产里的 xu 仍是旧构建，需发新 tag（如 v0.7.1）才能让"一键安装/升级"拿到修复版。
+
 ## 0.00000 2026-12-24 晚：udpfec 卡死修复（xu 0.7.3-xuone.1，已部署两端）
 
 **现象（用户）**：FlClash 走 xu-udp（10808）看 YouTube 4K，连续拖动几秒卡死 → FlClash 短暂不通 → 过会儿恢复。

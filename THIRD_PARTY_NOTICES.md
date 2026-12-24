@@ -60,8 +60,15 @@ work under AGPL-3.0.
   - `internal/transport/quic.go`, `auto.go`, `internal/fecconn/fecconn.go`: enlarge UDP socket
     buffers (4 MiB) on the FEC path — quic-go only auto-tunes PacketConns that implement
     `syscall.Conn`, which the FEC wrapper is not (Windows default is 64 KiB).
-  - `internal/server/server.go` + `internal/client/auto.go`: `XU_AUTO_DEBUG`-gated connection
-    stats logging (off by default).
+  - `internal/client/client.go`: streams are wrapped in `tunnelStream`; `Close()` now also calls
+    `CancelRead(0)` so unread receive data of aborted streams no longer pins the connection-level
+    MAX_DATA flow-control window (quic-go's Stream.Close only closes the send side). Without this,
+    Chrome seek-aborted streams leaked the window until no stream data (not even a 2-byte
+    StatusOK) could be sent, while DATAGRAM probes kept flowing.
+  - `internal/server/server.go`: symmetric `st.CancelRead(0)` after `handleRW` returns.
+  - `internal/server/server.go` + `internal/client/auto.go` + `client.go`: `XU_AUTO_DEBUG`-gated
+    connection stats and per-event logs (stream accepted / request / dial / response errors; off by
+    default).
   - `cmd/xu/main.go`: version string `0.7.3-xuone.1`.
 - Xu adds a second, independent UDP data path (QUIC + adaptive congestion
   control, SOCKS5 127.0.0.1:10808 by default). It does not replace or modify
