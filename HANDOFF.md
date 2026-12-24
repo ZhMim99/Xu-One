@@ -2,6 +2,16 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.000 旧 v0.4 客户端清理 + FlClash 节点整理（2026-12-24，用户确认"要"）
+
+- 旧 v0.4 客户端已彻底移除：停用并删除计划任务 `XuOneClient`；结束 `C:\Program Files\XuOne\xuone-client.exe` 进程；停止并删除 WinDivert 内核驱动服务（`sc stop WinDivert`，随后服务自动消失）；删除 `C:\Program Files\XuOne` 目录。现在只剩两个任务：`XuOneClient2`（TCP）+ `XuOneUdpClient`（UDP）。
+- FlClash（com.follow.clash, v0.9.6）active profile `profiles\388840275826446336.yaml`（UI 名 2026-12.yaml）修改：
+  - 删除 4 个旧节点：`🇸🇬 xu-quic-aws`(10809，无监听)、`🇸🇬 xu-quic-sglite`(10808 旧)、`Xu-sglite-v6`(1080，随旧客户端失效)、`Xu-aws-v6`(1081)；
+  - 新增 2 个节点：`xu-one-tcp` → 127.0.0.1:1081 (socks5, udp:false)、`xu-udp` → 127.0.0.1:10808 (socks5, udp:false)；
+  - 🚀 节点选择组内的 4 个旧引用替换为 `xu-one-tcp` / `xu-udp`（其余 3 个组本就不引用这 4 个节点）。
+  - 改后 YAML 解析通过；在 FlClash 配置页点 2026-11.yaml 再点回 2026-12.yaml 触发重载（未关闭 FlClash）；`config.yaml` 已重新生成（522,403 bytes，17:22:15），35 个代理（原 37），只剩新节点名；🚀 节点选择当前仍是 🇲🇾 aws-MY-V6-anytls；经 7890 出口 204 正常。
+  - 备份：`C:\Users\Administrator\xuone-upgrade\flclash-backup\profile-388840275826446336.yaml.20261224-1722.bak`、`config.yaml.20261224-1722.bak`。
+
 ## 0.00 v0.7.0 已发布 + 双端已升级（2026-12-24）
 
 ### GitHub
