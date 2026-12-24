@@ -17,8 +17,8 @@ func parseFirewallIP(s string) (netip.Addr, error) {
 }
 
 const (
-	winRuleInName    = "kcp-over-tcp-in"
-	winRuleOutName   = "kcp-over-tcp-out"
+	winRuleInName    = "xuone-in"
+	winRuleOutName   = "xuone-out"
 	nftTableName     = "kcp_over_tcp"
 	nftShareTable    = "kcp_over_tcp_share"
 	iptShareChain    = "KCP_SHARE_IN"

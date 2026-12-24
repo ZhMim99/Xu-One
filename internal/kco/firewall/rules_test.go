@@ -58,8 +58,8 @@ func TestRenderRulesWindowsClient(t *testing.T) {
 	if len(rules) != 2 {
 		t.Fatalf("got %d rules, want 2", len(rules))
 	}
-	wantIn := `netsh advfirewall firewall add rule name="kcp-over-tcp-in" dir=in action=block protocol=TCP remoteip=203.0.113.10 remoteport=443`
-	wantOut := `netsh advfirewall firewall add rule name="kcp-over-tcp-out" dir=out action=block protocol=TCP remoteip=203.0.113.10 remoteport=443`
+	wantIn := `netsh advfirewall firewall add rule name="xuone-in" dir=in action=block protocol=TCP remoteip=203.0.113.10 remoteport=443`
+	wantOut := `netsh advfirewall firewall add rule name="xuone-out" dir=out action=block protocol=TCP remoteip=203.0.113.10 remoteport=443`
 	if rules[0] != wantIn {
 		t.Errorf("rules[0] = %q, want %q", rules[0], wantIn)
 	}

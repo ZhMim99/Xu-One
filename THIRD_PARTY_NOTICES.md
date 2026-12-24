@@ -21,9 +21,13 @@ Xu-One v0.6.0-port1 and later versions include a ported copy of the
 - Modifications for Xu-One:
   - import paths rewritten to `github.com/ZhMim99/Xu-One/internal/kco/...`;
   - `cmd/xuone-client` and `cmd/xuone-server` are thin wrappers that keep the
-    `-config`/`-c` command-line shape and default client/server role;
+    `-config`/`-c` command-line shape and default client/server role; the
+    client wrapper also writes rotated diagnostic logs;
+  - Windows firewall suppression rules renamed from `kcp-over-tcp-in/out` to
+    `xuone-in/out` so Xu-One and an installed kcp-over-tcp client do not
+    overwrite each other's rules;
   - new YAML configuration files (`kcp.yaml` on both ends), MTU 1350,
-    KCP windows 4096, Brutal mode, 300 Mbps, auto-tune/FEC disabled.
+    KCP windows 4096, Brutal mode, 300 Mbps, auto-tune enabled, FEC disabled.
 
 Because this is a derivative work combining Xu-One code with AGPL-3.0 code,
 **the combined repository and distributed binaries are licensed under
