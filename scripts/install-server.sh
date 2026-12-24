@@ -90,17 +90,30 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "请以 root 运行: sudo bash $0 ..."
 
+# 包管理器安装（apt 必须先 update，否则旧索引里的版本在源上已 404）
+pkg_install(){
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null
+  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q "$@" >/dev/null
+  elif command -v yum >/dev/null 2>&1; then yum install -y -q "$@" >/dev/null
+  else return 1; fi
+}
+
+# 解 zip：有 unzip 用 unzip，没有则尝试 python3（不依赖装包）
+extract_zip(){
+  if command -v unzip >/dev/null 2>&1; then unzip -q -o "$1" -d "$2"; return $?; fi
+  if command -v python3 >/dev/null 2>&1; then python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2"; return $?; fi
+  return 1
+}
+
 # ---------- 下载工具 ----------
 DL=""
 if command -v curl >/dev/null 2>&1; then DL=curl
 elif command -v wget >/dev/null 2>&1; then DL=wget
 else
   info "安装 curl..."
-  if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq curl
-  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q curl
-  elif command -v yum >/dev/null 2>&1; then yum install -y -q curl
-  else die "无 curl/wget 且无法自动安装"; fi
-  DL=curl
+  pkg_install curl || die "无 curl/wget 且无法自动安装"; command -v curl >/dev/null 2>&1 || die "curl 安装失败"; DL=curl
 fi
 
 fetch(){ # fetch URL DEST
@@ -220,10 +233,7 @@ build_from_source(){
   if [ -z "$src" ]; then
     command -v git >/dev/null 2>&1 || {
       info "安装 git..."
-      if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq git
-      elif command -v dnf >/dev/null 2>&1; then dnf install -y -q git
-      elif command -v yum >/dev/null 2>&1; then yum install -y -q git
-      else die "需要 git"; fi
+      pkg_install git || die "需要 git（自动安装失败）"
     }
     src="$TMP/src"
     info "克隆 $REPO_ONE ($XUONE_BRANCH) ..."
@@ -267,12 +277,10 @@ else
         [ -n "$XU_VER" ] || XU_VER="$(latest_ver "$REPO_XU")"
         [ -n "$XU_VER" ] && fetch_gh "$REPO_XU" "releases/download/$XU_VER/xu-linux-$ARCH.zip" "$TMP/xu.zip"
       fi
-      command -v unzip >/dev/null 2>&1 || {
-        if command -v apt-get >/dev/null 2>&1; then apt-get install -y -qq unzip
-        elif command -v dnf >/dev/null 2>&1; then dnf install -y -q unzip
-        elif command -v yum >/dev/null 2>&1; then yum install -y -q unzip; fi
-      }
-      if unzip -q -o "$TMP/xu.zip" -d "$TMP/xupkg"; then
+      if ! command -v unzip >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+        pkg_install unzip >/dev/null 2>&1 || true
+      fi
+      if extract_zip "$TMP/xu.zip" "$TMP/xupkg"; then
         found="$(find "$TMP/xupkg" -name "xu-linux-$ARCH" -o -name "xu" | head -1)"
         if [ -n "$found" ]; then install -m 0755 "$found" "$TMP/xu-linux-$ARCH"; REL_OK=1; fi
       fi
