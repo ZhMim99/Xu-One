@@ -56,30 +56,29 @@ function Die($m){ Write-Host ('[xu-one] ERROR: ' + $m) -ForegroundColor Red; exi
 
 function Download($url, $dest){
   $urls = @($url, ('https://ghproxy.net/' + $url), ('https://gh-proxy.com/' + $url))
-  $modes = @('proxy','direct')
-  if (-not ($env:HTTPS_PROXY -or $env:HTTP_PROXY -or $env:https_proxy -or $env:http_proxy)) { $modes = @('direct') }
   foreach($u in $urls){
-    foreach($mode in $modes){
-      try {
-        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-          $a = @('-fsSL','--connect-timeout','15','--max-time','180','--retry','1','-o',$dest)
-          if ($mode -eq 'direct') { $a += @('--noproxy','*') }
-          $a += $u
-          & curl.exe @a
-          if ($LASTEXITCODE -eq 0 -and (Test-Path $dest) -and (Get-Item $dest).Length -gt 0) { return $true }
-        } else {
-          Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $dest -TimeoutSec 180
-          if (Test-Path $dest) { return $true }
-        }
-      } catch {}
-      if (Test-Path $dest) { Remove-Item $dest -Force -ErrorAction SilentlyContinue }
-    }
+    try {
+      if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        $a = @('-fsSL','--connect-timeout','15','--max-time','180','--retry','1','-o',$dest)
+        if ($script:ProxyUrl) { $a += @('-x', $script:ProxyUrl) } else { $a += @('--noproxy','*') }
+        $a += $u
+        & curl.exe @a
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $dest) -and (Get-Item $dest).Length -gt 0) { return $true }
+      } else {
+        Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $dest -TimeoutSec 180
+        if (Test-Path $dest) { return $true }
+      }
+    } catch {}
+    if (Test-Path $dest) { Remove-Item $dest -Force -ErrorAction SilentlyContinue }
   }
   return $false
 }
 function Get-LatestTag($repo){
   try {
-    $r = & curl.exe -s -o NUL -w '%{redirect_url}' --connect-timeout 15 ('https://github.com/' + $repo + '/releases/latest')
+    $a = @('-s','-o','NUL','-w','%{redirect_url}','--connect-timeout','15')
+    if ($script:ProxyUrl) { $a += @('-x', $script:ProxyUrl) } else { $a += @('--noproxy','*') }
+    $a += ('https://github.com/' + $repo + '/releases/latest')
+    $r = & curl.exe @a
     if ($r -match '/tag/([^/\s]+)$') { return $Matches[1] }
   } catch {}
   return $null
@@ -131,18 +130,6 @@ function Ensure-Task($name, $exe, $arg){
 $NodeName = $null
 if ($ArgsRaw -match '-Node\s+([A-Za-z0-9_\-]+)') { $NodeName = $Matches[1] }
 if ($NodeName) {
-  # 端口: 未指定时自动取下一个空闲号（扫描已有的 kcp-*.yaml / xu-client-*.yaml 的本地端口）
-  $TcpPort = 1082; $UdpPort = 10809
-  foreach($cf in (Get-ChildItem $InstallDir -Filter 'kcp-*.yaml' -File -ErrorAction SilentlyContinue)) {
-    $m = [regex]::Match((Get-Content $cf.FullName -Raw), 'listen:\s*"?127\.0\.0\.1:(\d+)')
-    if ($m.Success -and ([int]$m.Groups[1].Value -ge $TcpPort)) { $TcpPort = [int]$m.Groups[1].Value + 1 }
-  }
-  foreach($cf in (Get-ChildItem $InstallDir -Filter 'xu-client-*.yaml' -File -ErrorAction SilentlyContinue)) {
-    $m = [regex]::Match((Get-Content $cf.FullName -Raw), 'socks5:\s*"?127\.0\.0\.1:(\d+)')
-    if ($m.Success -and ([int]$m.Groups[1].Value -ge $UdpPort)) { $UdpPort = [int]$m.Groups[1].Value + 1 }
-  }
-  if ($ArgsRaw -match '-TcpPort\s+(\d+)') { $TcpPort = [int]$Matches[1] }
-  if ($ArgsRaw -match '-UdpPort\s+(\d+)') { $UdpPort = [int]$Matches[1] }
   $NTcp    = 'xu-' + $NodeName + '-tcp'
   $NUdp    = 'xu-' + $NodeName + '-udp'
   $nTcpTask = 'XuOneClient-' + $NodeName
@@ -150,6 +137,26 @@ if ($NodeName) {
   $nTcpCfg  = Join-Path $InstallDir ('kcp-' + $NodeName + '.yaml')
   $nUdpCfg  = Join-Path $InstallDir ('xu-client-' + $NodeName + '.yaml')
   $nCfgSrc  = Join-Path $BatDir ('client-configs-' + $NodeName)
+  # 端口: 同名节点已存在 → 沿用现有端口; 新节点 → 自动取下一个未用端口 (TCP 从 1082 起 / UDP 从 10809 起)
+  $TcpPort = 0; $UdpPort = 0
+  if (Test-Path $nTcpCfg) { $m = [regex]::Match((Get-Content $nTcpCfg -Raw), 'listen:\s*"?127\.0\.0\.1:(\d+)'); if ($m.Success) { $TcpPort = [int]$m.Groups[1].Value } }
+  if (Test-Path $nUdpCfg) { $m = [regex]::Match((Get-Content $nUdpCfg -Raw), 'socks5:\s*"?127\.0\.0\.1:(\d+)'); if ($m.Success) { $UdpPort = [int]$m.Groups[1].Value } }
+  if ($TcpPort -eq 0) {
+    $TcpPort = 1082
+    foreach($cf in (Get-ChildItem $InstallDir -Filter 'kcp-*.yaml' -File -ErrorAction SilentlyContinue)) {
+      $m = [regex]::Match((Get-Content $cf.FullName -Raw), 'listen:\s*"?127\.0\.0\.1:(\d+)')
+      if ($m.Success -and ([int]$m.Groups[1].Value -ge $TcpPort)) { $TcpPort = [int]$m.Groups[1].Value + 1 }
+    }
+  }
+  if ($UdpPort -eq 0) {
+    $UdpPort = 10809
+    foreach($cf in (Get-ChildItem $InstallDir -Filter 'xu-client-*.yaml' -File -ErrorAction SilentlyContinue)) {
+      $m = [regex]::Match((Get-Content $cf.FullName -Raw), 'socks5:\s*"?127\.0\.0\.1:(\d+)')
+      if ($m.Success -and ([int]$m.Groups[1].Value -ge $UdpPort)) { $UdpPort = [int]$m.Groups[1].Value + 1 }
+    }
+  }
+  if ($ArgsRaw -match '-TcpPort\s+(\d+)') { $TcpPort = [int]$Matches[1] }
+  if ($ArgsRaw -match '-UdpPort\s+(\d+)') { $UdpPort = [int]$Matches[1] }
   # -Ssh root@1.2.3.4 [-SshPort 22]: 直接从服务器 /etc/xu-one/client-bundle 拉两份配置, 不用手动拷
   $SshTarget = $null; $SshPort = '22'
   if ($ArgsRaw -match '-Ssh\s+(\S+)') { $SshTarget = $Matches[1] }
@@ -259,6 +266,16 @@ if ($NodeName) {
   Info '=============================================='
   exit 0
 }
+# ---------- 本地代理探测 (FlClash/Clash 混合端口, 环境变量 HTTPS_PROXY 等) ----------
+$script:ProxyUrl = $null
+$proxyCands = New-Object 'System.Collections.Generic.List[string]'
+foreach($e in @($env:HTTPS_PROXY, $env:HTTP_PROXY, $env:https_proxy, $env:http_proxy)) { if ($e) { $proxyCands.Add($e) } }
+foreach($pp in 7890,7897,7891,1080,1087,7892,2080,8889) { $proxyCands.Add('http://127.0.0.1:' + $pp) }
+foreach($pu in $proxyCands) {
+  $pr = & curl.exe -s -o NUL -w '%{http_code}' --connect-timeout 2 --max-time 4 -x $pu https://github.com/ZhMim99/Xu-One/releases/latest 2>$null
+  if (("$pr") -match '^(200|301|302)$') { $script:ProxyUrl = $pu; break }
+}
+if ($script:ProxyUrl) { Info ('  使用本地代理: ' + $script:ProxyUrl) } else { Info '  未检测到本地代理, 直连 GitHub' }
 Info ('安装目录: ' + $InstallDir)
 if ($DryRun) { Warn 'DryRun 模式: 只打印计划, 不做任何改动' }
 if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $Work | Out-Null }
