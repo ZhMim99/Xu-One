@@ -2,6 +2,15 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.0000000000 2026-12-25 凌晨：破云 brea.cloud 对照实验 —— ~11MB/s 不是 AWS 限制，是 1MiB cwnd 上限
+
+- 方法：把同一份 xu（v0.7.1 构建）临时放到破云（38.247.26.28，root，SSH 31266；一次性的 /tmp/xu-test + /tmp/xu-test-server.yaml，UDP 4433），本机临时客户端（10990，transport udpfec）经它下载 OVH 100MB；测完已 kill 并删除全部临时文件，未动其 sing-box/caddy/kcp-over-tcp-server 等现有服务。
+- 结果：**破云 3.90–4.02 MB/s**（RTT 192ms）；**AWS 10.6–12.4 MB/s**（RTT 61ms）。
+- 换算在途量：AWS 11.1×0.061≈0.68MB；破云 3.95×0.192≈0.76MB —— 都是 **1MiB cwnd 上限的 ~70%**，吞吐严格 ∝ 1/RTT。
+- **结论：不是 AWS 特有的限制**；瓶颈是我们自己设的 `autoMaxCwnd = 1MiB`（BBR 把窗口顶在 cap 上）。RTT 越大天花板越低（破云 192ms → 4MB/s，AWS 61ms → 11MB/s）。
+- 另一个线索：2MiB cap 实验开头 2 秒 RTT 仍 64ms 时发过 ~27k pkt/s（≈32MB/s），随后队列爆掉 RTT 4s——说明**线路 UDP 本身能跑 >20MB/s**，只是 BBR 在 cap 放开后不会稳态。
+- 下一步（若继续追平 TCP）：做 RTT 自适应的 cwnd 上限——`autoCC.SetRTTStatsProvider` 里已有 rttStats，可在 smoothedRTT≈minRTT 时允许窗口缓慢涨到 2–4MiB，RTT 明显抬升（队列堆积）立即收回 1MiB，带迟滞防抖；目标 cwnd≈2×BDP（61ms 下 20MB/s≈1.2–2MB）而不触发 RTT 雪崩。
+
 ## 0.000000000 2026-12-24 深夜 3：UDP 提速深改尝试（多连接池）——结论：UDP 通道有 ~11MB/s 共享上限
 
 **尝试**：给 xu 客户端加 `conn_num` 多连接池（transport=udpfec 且 conn_num>1 时，按流轮询分配到 N 条独立 FEC 连接，各自 cwnd/五元组；dial 失败换连接重试、启动补齐、退出关闭）。已在本地验证 2 条 UDP 端点（64079/64080）都建立。
