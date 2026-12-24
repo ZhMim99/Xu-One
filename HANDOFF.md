@@ -2,6 +2,20 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.000000000000 2026-12-25 凌晨 3：UDP 改 cc: brutal @190Mbps → 15–16.5MB/s（逼近 TCP 19.7）
+
+- 翻 journal 发现：之前 brutal@150 时稳态段 cwnd 2.33MB、rtt 62ms、lost=0、15.7k pkt/s=18.8MB/s 线上 → brutal 能跑满声明带宽（当时 curl 均值低是含爬坡）。
+- 复测（客户端 transport: udpfec + cc brutal, up_mbps 20；服务端 cc brutal + down_mbps 逐档）：
+  - 150：14.05 / 13.84 / 14.06 / 13.95 MB/s（稳）
+  - **190：15.92 / 13.32 / 16.21 / 16.00，随后 13.8 / 16.5 / 16.5 → 约 15–16.5（最佳）**
+  - 205：14.09 / 15.94 / 15.40 / 14.26（没更好）
+  - 220：11.4 / 18.2 / 7.9 不稳（RTT→3.2s 时 hysteria 公式 cwnd=bps×rtt×2 涨到 178MB 正反馈）
+  - 另试 transport: quic + brutal（想省 FEC 开销）：1.3–1.5MB/s（对 auto 服务端走 legacy 路径，慢）→ 弃
+- 差距分析：brutal@190 线上 23.8MB/s，FEC 冗余 ~1.4×（loss 5–7% → parity m≈4）→ 载荷 ~16；TCP 19.7 无此开销。想再抬可把 parity 目标 0.5%→2%（约 +8%）等，收益有限。
+- **最终配置（已生效）**：AWS `/etc/xu/server.yaml`：`cc: brutal` + `down_mbps: 190`（备份 `server.yaml.pre-brutal2`）；本机 `xu-client.yaml`：`cc: brutal` + `up_mbps: 20` + `transport: udpfec`（备份 %TEMP%\\xu-ssh\\xu-client.yaml.pre-brutal2）。`XU_AUTO_DEBUG` 已清；代码未改（v0.7.1）。
+- 验证：10808→204 / 16.55MB/s；1081→204。
+- 备注：brutal 定速+ackRate 反馈（钳 0.8，最多 ×1.25）；若线路劣化可回 `cc: auto`。
+
 ## 0.00000000000 2026-12-25 凌晨 2：RTT 自适应 cwnd 尝试（失败，已回滚）
 
 - 方案：autoCC 把固定 1MiB 上限换成 dynCap（1MiB→4MiB），每 100ms 调一次：srtt≤minRTT+3ms → +256KiB；srtt≥minRTT+20ms → ×3/4；中间保持。
