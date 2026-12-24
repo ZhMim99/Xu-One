@@ -1,5 +1,7 @@
 # Xu-One
 
+> **v0.7.2 版本说明**：UDP（xu）新增自研自适应定速拥塞控制 `cc: rate`（`down_mbps: 0` / `up_mbps: 0`），UDP 吞吐追平 TCP 并可自适应不同线路；FEC 冗余降到 ~1.15×，新增 `xu fec[dbg]` 诊断；详见 `docs/releases/v0.7.2.md`。
+>
 > **v0.7.1 版本说明**：修复 UDP（udpfec）卡死（cwnd 失控 / 流控窗口泄漏 / 坏通道回退），xu 更新为 0.7.3-xuone.1，详见 `docs/releases/v0.7.1.md`。
 >
 > **v0.7.0 版本说明**：v0.7.0 在 v0.6.1 的 TCP 主链路（移植 kcp-over-tcp v1.6.1）基础上，合并了自研 UDP 项目 [Xu](https://github.com/ZhMim99/Xu) v0.7.2，形成 TCP + UDP 双协议（详见下方"双协议一键安装"）；TCP 引擎参数与 v0.6.1 相同。
