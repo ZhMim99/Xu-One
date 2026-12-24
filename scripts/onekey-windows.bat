@@ -53,17 +53,24 @@ function Die($m){ Write-Host ('[xu-one] ERROR: ' + $m) -ForegroundColor Red; exi
 
 function Download($url, $dest){
   $urls = @($url, ('https://ghproxy.net/' + $url), ('https://gh-proxy.com/' + $url))
+  $modes = @('proxy','direct')
+  if (-not ($env:HTTPS_PROXY -or $env:HTTP_PROXY -or $env:https_proxy -or $env:http_proxy)) { $modes = @('direct') }
   foreach($u in $urls){
-    try {
-      if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe -fsSL --noproxy '*' --connect-timeout 15 --retry 1 --max-time 300 -o $dest $u
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $dest) -and (Get-Item $dest).Length -gt 0) { return $true }
-      } else {
-        Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $dest -TimeoutSec 300
-        if (Test-Path $dest) { return $true }
-      }
-    } catch {}
-    if (Test-Path $dest) { Remove-Item $dest -Force -ErrorAction SilentlyContinue }
+    foreach($mode in $modes){
+      try {
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+          $a = @('-fsSL','--connect-timeout','15','--max-time','180','--retry','1','-o',$dest)
+          if ($mode -eq 'direct') { $a += @('--noproxy','*') }
+          $a += $u
+          & curl.exe @a
+          if ($LASTEXITCODE -eq 0 -and (Test-Path $dest) -and (Get-Item $dest).Length -gt 0) { return $true }
+        } else {
+          Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $dest -TimeoutSec 180
+          if (Test-Path $dest) { return $true }
+        }
+      } catch {}
+      if (Test-Path $dest) { Remove-Item $dest -Force -ErrorAction SilentlyContinue }
+    }
   }
   return $false
 }
