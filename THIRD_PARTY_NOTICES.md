@@ -49,6 +49,20 @@ work under AGPL-3.0.
   (**GPL-3.0-or-later**), so the combined `xu` binary is GPL-3.0-or-later
   even though Xu's own source files are MIT. This is compatible with the
   repository-wide AGPL-3.0 (GPLv3/AGPLv3 combination is explicitly permitted).
+- Xu-One modifications to the vendored `xu/` copy (kept minimal; see `git log`):
+  - `internal/client/auto.go` + `client.go`: after switching to udpfec, a DATAGRAM echo watchdog
+    (1/s probe, 8s silence = dead) falls back to QUIC and blocks re-upgrade for 15 min
+    (`fecBlockUntil`); without it a broken udpfec session only recovered after the 15s
+    stream-handshake timeout and the client kept re-switching every ~40s.
+  - `internal/transport/auto_cc.go`: cap the auto congestion window at 1 MiB (`autoMaxCwnd`).
+    With FEC repairing losses, BBR's STARTUP no longer sees loss and grew cwnd to ~12.5 MB,
+    inflating RTT to 1-3 s and collapsing the session.
+  - `internal/transport/quic.go`, `auto.go`, `internal/fecconn/fecconn.go`: enlarge UDP socket
+    buffers (4 MiB) on the FEC path — quic-go only auto-tunes PacketConns that implement
+    `syscall.Conn`, which the FEC wrapper is not (Windows default is 64 KiB).
+  - `internal/server/server.go` + `internal/client/auto.go`: `XU_AUTO_DEBUG`-gated connection
+    stats logging (off by default).
+  - `cmd/xu/main.go`: version string `0.7.3-xuone.1`.
 - Xu adds a second, independent UDP data path (QUIC + adaptive congestion
   control, SOCKS5 127.0.0.1:10808 by default). It does not replace or modify
   the Xu-One TCP main link (ported kcp-over-tcp engine).

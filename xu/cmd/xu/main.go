@@ -19,7 +19,7 @@ import (
 	"xu/internal/transport"
 )
 
-const version = "0.7.2"
+const version = "0.7.3-xuone.1"
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)

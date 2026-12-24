@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"log"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,7 +20,15 @@ const (
 	autoHoldFor     = 2 * time.Minute
 	autoMinProbes   = 200
 	autoMinLost     = 8
-	autoRiseLoss    = 0.02
+	// 实测这条线路 QUIC 约 1.4MB/s、udpfec 约 3-4.6MB/s：FEC 修复掉丢包后
+	// BBR 才能跑起来，2% 阈值是有收益的，保持不变。
+	autoRiseLoss = 0.02
+
+	// 切到 udpfec 后的存活探测：服务端对 auto 连接照常回显 DATAGRAM 探测。
+	// 连续 fecWatchMiss 收不到回显即判死，主动回退 QUIC 并冷却 fecFailBackoff。
+	fecWatchEvery  = 1 * time.Second
+	fecWatchMiss   = 8 * time.Second
+	fecFailBackoff = 15 * time.Minute
 )
 
 // probeCounts 是最新一次回显时刻的累计快照，三个值时间上一致，不受在途包影响。
@@ -148,7 +157,7 @@ func (c *Client) monitor(ctx context.Context, initial *quic.Conn, initialFEC boo
 			continue
 		}
 		up, down, upgrade := window.next(time.Now(), counts)
-		if !upgrade {
+		if !upgrade || c.fecBlocked() {
 			continue
 		}
 		mode, want := "udpfec", true
@@ -174,8 +183,61 @@ func (c *Client) monitor(ctx context.Context, initial *quic.Conn, initialFEC boo
 		seq = c.seq
 		c.mu.Unlock()
 		log.Printf("xu auto: transport=%s (old live streams stay connected)", mode)
-		// FEC 会话不再持续探测；失效后的重连会回到 QUIC 并重新启动测量。
+		// FEC 会话不再测量丢包（修复后看不到真实丢包），但仍做存活探测：
+		// 通道失灵时快速回退 QUIC，而不是等 15s 握手超时后才重连。
+		go c.watchFEC(ctx, next)
 		return
+	}
+}
+
+// watchFEC 在切到 udpfec 后每秒发一条 DATAGRAM 探测并等待回显。
+// 连续 fecWatchMiss 秒没有回显即认定该通道已不可用：resetSession（会记录退避）
+// 并关闭连接，下一条请求自动回到 QUIC。任何 echo 都说明双向通道仍通。
+func (c *Client) watchFEC(ctx context.Context, conn *quic.Conn) {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex
+	lastEcho := time.Now()
+	go func() {
+		for {
+			b, err := conn.ReceiveDatagram(wctx)
+			if err != nil {
+				return
+			}
+			if _, ok := proto.DecodeProbe(b); ok {
+				mu.Lock()
+				lastEcho = time.Now()
+				mu.Unlock()
+			}
+		}
+	}()
+	t := time.NewTicker(fecWatchEvery)
+	defer t.Stop()
+	var seq atomic.Uint32
+	for {
+		select {
+		case <-wctx.Done():
+			return
+		case <-conn.Context().Done():
+			return
+		case <-t.C:
+		}
+		_ = conn.SendDatagram(proto.EncodeProbe(proto.Probe{Seq: seq.Add(1)}))
+		mu.Lock()
+		idle := time.Since(lastEcho)
+		mu.Unlock()
+		if os.Getenv("XU_AUTO_DEBUG") != "" {
+			st := conn.ConnectionStats()
+			log.Printf("xu auto[dbg]: fec sent=%d recv=%d lost=%d rtt=%s cwnd=%d echoIdle=%s", st.PacketsSent, st.PacketsReceived, st.PacketsLost, st.SmoothedRTT.Round(time.Millisecond), st.CongestionWindow, idle.Round(time.Millisecond))
+		}
+		if idle > fecWatchMiss {
+			st := conn.ConnectionStats()
+			log.Printf("xu auto[dbg]: silent fec conn stats sent=%d recv=%d lost=%d rtt=%s cwnd=%d", st.PacketsSent, st.PacketsReceived, st.PacketsLost, st.SmoothedRTT.Round(time.Millisecond), st.CongestionWindow)
+			if c.resetSession(conn) {
+				log.Printf("xu auto: udpfec session silent for %s, falling back to quic (cooldown %s)", idle.Round(time.Second), fecFailBackoff)
+			}
+			return
+		}
 	}
 }
 

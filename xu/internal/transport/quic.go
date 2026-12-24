@@ -122,6 +122,20 @@ func Dial(ctx context.Context, addr string, tlsConf *tls.Config) (*quic.Conn, er
 	return quic.DialAddr(ctx, addr, tlsConf, quicConfig())
 }
 
+// udpBufSize 是 FEC 通道 UDP socket 的收发缓冲。quic-go 只对实现
+// syscall.Conn 的 PacketConn 自动放大缓冲（internal/udp.Wrap）；fecconn.Conn
+// 不是 syscall.Conn，走 basicConn 路径，不会放大——Windows 默认仅 64KB，
+// 高码率突发（如 4K）时接收端内核直接丢包。这里显式设置。
+const udpBufSize = 4 << 20
+
+func tuneUDPBuffers(pc *net.UDPConn) {
+	if pc == nil {
+		return
+	}
+	_ = pc.SetReadBuffer(udpBufSize)
+	_ = pc.SetWriteBuffer(udpBufSize)
+}
+
 func fecQUICConfig() *quic.Config {
 	c := quicConfig()
 	c.InitialPacketSize = 1200 // 线上再加 fecconn.Overhead 字节
@@ -157,6 +171,7 @@ func DialFEC(ctx context.Context, addr string, tlsConf *tls.Config) (*quic.Conn,
 	if err != nil {
 		return nil, err
 	}
+	tuneUDPBuffers(pc)
 	fc := fecconn.Wrap(pc)
 	conn, err := quic.Dial(ctx, fc, ua, tlsConf, fecQUICConfig())
 	if err != nil {

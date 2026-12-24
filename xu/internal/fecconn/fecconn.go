@@ -80,6 +80,11 @@ type Conn struct {
 
 // Wrap 包装一个 UDP socket。两端必须同时启用。
 func Wrap(pc net.PacketConn) *Conn {
+	// quic-go 不会为不是 syscall.Conn 的 PacketConn 放大缓冲，这里主动设置。
+	if u, ok := pc.(*net.UDPConn); ok {
+		_ = u.SetReadBuffer(4 << 20)
+		_ = u.SetWriteBuffer(4 << 20)
+	}
 	return wrap(pc, nil)
 }
 

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"os"
 	"bytes"
 	"context"
 	"errors"
@@ -114,6 +115,7 @@ func (s *Server) handleAutoConn(ctx context.Context, conn *quic.Conn, fec bool) 
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	go echoProbes(ctx, conn)
+	go debugConnStats(ctx, conn)
 	for {
 		st, err := conn.AcceptStream(ctx)
 		if err != nil {
@@ -124,6 +126,26 @@ func (s *Server) handleAutoConn(ctx context.Context, conn *quic.Conn, fec bool) 
 			defer wg.Done()
 			s.handleControl(st, conn, fec)
 		}()
+	}
+}
+
+// debugConnStats 仅在 XU_AUTO_DEBUG 非空时每秒打印 auto 连接的 QUIC 统计，用于定位卡顿。
+func debugConnStats(ctx context.Context, conn *quic.Conn) {
+	if os.Getenv("XU_AUTO_DEBUG") == "" {
+		return
+	}
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-conn.Context().Done():
+			return
+		case <-t.C:
+		}
+		st := conn.ConnectionStats()
+		log.Printf("xu auto[dbg] server conn %s: sent=%d recv=%d lost=%d rtt=%s cwnd=%d", conn.RemoteAddr(), st.PacketsSent, st.PacketsReceived, st.PacketsLost, st.SmoothedRTT.Round(time.Millisecond), st.CongestionWindow)
 	}
 }
 

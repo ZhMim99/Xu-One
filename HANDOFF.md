@@ -2,6 +2,29 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.00000 2026-12-24 晚：udpfec 卡死修复（xu 0.7.3-xuone.1，已部署两端）
+
+**现象（用户）**：FlClash 走 xu-udp（10808）看 YouTube 4K，连续拖动几秒卡死 → FlClash 短暂不通 → 过会儿恢复。
+**日志**（C:\ProgramData\XuOne\logs\xu-client.log）：17:24:44 down 2.2% → 切 udpfec → ~16s 后新连接 `handshake failed ... deadline exceeded`（15s 握手超时）→ 重连回 quic → 40s 后又切 udpfec → 又超时，循环。服务端 journal 对应：switch acknowledged → 约 30s 后 client authenticated（重连）。
+
+**复现/定位**：本机加 Python UDP 丢包中继（127.0.0.1:47999→AWS:4433，双向 10% 随机丢包）+ 两端 `XU_AUTO_DEBUG=1` 连接统计后复现：
+- 失败时服务端 FEC 连接：sent=75642 / lost=54019（71%）/ RTT 1.03s→1.98s；**cwnd 从 38,400 暴涨到 4,021,292 → 8,675,380 → 12,508,572**。
+- 根因：udpfec 下 FEC 修复把丢包隐藏，sing-quic 的 BBR（congestion_meta2）在 STARTUP 阶段 `cwnd += bytesAcked` 一路翻倍（quic-go 上限 20000 包 ≈ 24MB）不收敛 → in-flight 巨量排队 → RTT 秒级 → 丢包雪崩 → 新流 CONNECT 15s 超时、连接假死。
+
+**修复**（xu/ fork → 0.7.3-xuone.1，改动已写入 THIRD_PARTY_NOTICES）：
+1. `internal/transport/auto_cc.go`：`autoMaxCwnd = 1MiB` 给自动拥塞控制加 cwnd 上限。
+2. `internal/client/auto.go` + `client.go`：切 udpfec 后起 DATAGRAM echo watchdog（1s 探一次；连续 8s 无回显判死）→ `resetSession` 回 QUIC 并设 `fecBlockUntil = now + 15min`（冷却期内 monitor 不再升级 udpfec，避免"重连→又切→又死"）。
+3. socket 缓冲：`transport.DialFEC`、`transport.ListenAuto`、`fecconn.Wrap` 设 4MiB 收发缓冲（quic-go 只对实现 syscall.Conn 的 PacketConn 自动放大，fecconn 包装走 basicConn 不会放大；Windows 默认 64KB）。
+4. `XU_AUTO_DEBUG=1` gated 统计日志（client watchFEC 每秒 / server handleAutoConn 每秒）；生产未设该 env。
+5. 版本：`xu 0.7.3-xuone.1`。
+- **阈值 autoRiseLoss 保持 0.02**：曾试 8%，实测本线路 QUIC≈1.4MB/s、udpfec≈3–4.66MB/s，FEC 收益很大，不能关；已改回。
+- 测试：`go test ./internal/transport ./internal/fecconn ./internal/client` 全部 ok。
+
+**验证**：中继 10% 丢包循环：修复前 3 次中 2 次静默（cwnd 爆），加 2MiB cap 后 1 次成功 1 次仍静默但服务端 cwnd 被压住（2,064,337），RTT 一路涨到 8s 判断为 Python 中继自身瓶颈（单线程 + 默认 UDP 缓冲）。最终 1MiB 版本已部署，生产烟测：1081→204、10808→204。
+- 部署：AWS `/usr/local/bin/xu` = 0.7.3-xuone.1（sha256 前缀 c5420ccb4747121f），xu.service active，`systemctl unset-environment XU_AUTO_DEBUG` 已清；本机 `C:\Program Files\XuOne-2\xu.exe` = 0.7.3-xuone.1（63E3F46D…），任务 XuOneUdpClient 已重启。
+- 未动：xu-one TCP 主链路（xuone-server 仍 v0.7.0）、端口/防火墙。
+- **未发新 Release**：v0.7.0 release 资产里的 xu 仍是旧构建（未带本修复）；`install-server.sh` 目前仍从 ZhMim99/Xu 上游 release 取 xu（上游未修）。要"一键安装/升级"拿到修复版需打新 tag（如 v0.7.1）重发。复现用临时文件在 `C:\Users\Administrator\xuone-upgrade\repro`（可删）。
+
 ## 0.000 旧 v0.4 客户端清理 + FlClash 节点整理（2026-12-24，用户确认"要"）
 
 - 旧 v0.4 客户端已彻底移除：停用并删除计划任务 `XuOneClient`；结束 `C:\Program Files\XuOne\xuone-client.exe` 进程；停止并删除 WinDivert 内核驱动服务（`sc stop WinDivert`，随后服务自动消失）；删除 `C:\Program Files\XuOne` 目录。现在只剩两个任务：`XuOneClient2`（TCP）+ `XuOneUdpClient`（UDP）。

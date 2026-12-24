@@ -30,6 +30,9 @@ type Client struct {
 	fecCap bool   // 服务端 ALPN 已确认支持 udpfec
 	seq    uint64 // 每次新会话递增，拒绝旧监控覆盖重连后的状态
 
+	// fecBlockUntil: udpfec 会话失败后的冷却截止时间，期间 monitor 不再升级 udpfec。
+	fecBlockUntil time.Time
+
 	handshakeTimeout time.Duration
 }
 
@@ -229,11 +232,22 @@ func (c *Client) resetSession(conn *quic.Conn) bool {
 	c.conn, c.mux = nil, nil
 	c.seq++
 	if c.cfg.Transport == "auto" {
+		if c.mode == "udpfec" {
+			// udpfec 会话失效：冷却一段时间再允许升级，避免重连后很快又切回坏通道
+			c.fecBlockUntil = time.Now().Add(fecFailBackoff)
+		}
 		c.mode = "quic"
 	}
 	c.mu.Unlock()
 	conn.CloseWithError(1, "proxy stream unresponsive")
 	return true
+}
+
+// fecBlocked 报告当前是否处于 udpfec 失败后的冷却期。
+func (c *Client) fecBlocked() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Now().Before(c.fecBlockUntil)
 }
 
 // Run 启动本地 SOCKS5 入口，阻塞直到 ctx 结束。

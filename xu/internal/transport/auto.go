@@ -112,6 +112,7 @@ func ListenAuto(addr string, tlsConf *tls.Config) (*AutoListener, error) {
 	if err != nil {
 		return nil, err
 	}
+	tuneUDPBuffers(pc) // 共享 socket：plain 与 FEC 两条通道共用，见 quic.go tuneUDPBuffers
 	ln, err := ListenAutoConn(pc, tlsConf)
 	if err != nil {
 		pc.Close()

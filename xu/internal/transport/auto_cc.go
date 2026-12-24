@@ -75,15 +75,28 @@ func (a *autoCC) noteEvent(sec int64, ack, loss uint64) {
 	a.ackRate = r
 }
 
+// autoMaxCwnd 是 autoCC 允许的最大拥塞窗口（1 MiB）。
+//
+// udpfec 下 FEC 修复把丢包藏住，BBR 的 STARTUP 阶段（cwnd += bytesAcked，
+// 上限 20000 包 ≈ 24MB）感知不到拥塞，实测 cwnd 会从 38KB 一路吹到 12.5MB：
+// 在途数据挤爆队列 → RTT 1-3s → 巨量丢包（lost 71%）→ 连接假死。
+// 本类线路 BDP ≈ 0.3MB，2MiB 窗口足够吃满（吞吐由 BBR pacing 决定），
+// 同时挡住失控放大。
+const autoMaxCwnd = 1 << 20
+
 func (a *autoCC) window() congestion.ByteCount {
 	w := a.inner.GetCongestionWindow()
 	a.mu.Lock()
 	r := a.ackRate
 	a.mu.Unlock()
-	if r >= 0.99 {
-		return w
+	win := w
+	if r < 0.99 {
+		win = congestion.ByteCount(float64(w) / r)
 	}
-	return congestion.ByteCount(float64(w) / r)
+	if win > autoMaxCwnd {
+		win = autoMaxCwnd
+	}
+	return win
 }
 
 // --- CongestionControl 接口：转发 inner，窗口类方法叠加补偿 ---
