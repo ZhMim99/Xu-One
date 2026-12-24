@@ -98,6 +98,13 @@ function Config-OK($path){
   $c = Get-Content -LiteralPath $path -Raw
   return ($c -notmatch 'CHANGE_ME|REPLACE_WITH|SERVER_IP')
 }
+function Get-Sha256($path){
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $fs = [IO.File]::OpenRead($path)
+    try { return (($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $fs.Dispose() }
+  } finally { $sha.Dispose() }
+}
 function Stop-OurProcess($exeName, $dir){
   Get-CimInstance Win32_Process -Filter ("Name='" + $exeName + "'") -ErrorAction SilentlyContinue | ForEach-Object {
     $cl = $_.CommandLine
@@ -150,7 +157,7 @@ if (-not $LocalOnly -and -not $DryRun) {
           $sumLine = Select-String -Path $sums -Pattern 'xu-windows-amd64\.zip' | Select-Object -First 1
           if ($sumLine) {
             $expect = $sumLine.Line.Split(' ')[0]
-            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $d).Hash.ToLower()
+            $actual = Get-Sha256 $d
             if ($expect -ne $actual) { Die ('Xu 安装包 SHA256 不匹配: ' + $actual) }
             Info '  SHA256 校验通过'
           } else { Warn '  校验文件中无本包记录, 跳过校验' }
