@@ -2,6 +2,14 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.0000000000000000 2026-12-25 凌晨 6：自适应定速档尝试（失败，已回滚；AWS 回固定 230）
+
+- 新增（未保留）：`cc: rate` + `down_mbps: 0` 自适应档 —— 自建 token-bucket pacer + 每 250ms 按丢包/RTT 的 AIMD（初始 6MB/s、±6%/15%、区间 1–30MB/s、cwnd=2×bps×rtt 封顶 4MiB）。
+- 破云实测：rate@230 只有 3.1–3.8MB/s（确认必须自适应）。
+- AWS 实测自适应：**11.4 / 9.6 / 3.9 / 14.8 MB/s，不收敛**；xdgb 日志：FEC 把丢包修没 → loss 恒 0 → bps 涨到 30 封顶；同时自建 pacer 在目标 30MB/s 时实际只发 ~8k pkt/s(9.6MB/s)（cwnd 4MB/rtt 64ms 均非约束）→ pacer 有 bug 待查。
+- 已回滚：`git checkout` 掉 rate_cc.go/quic.go 的改动（仍 `654a9d9` 版本 = 固定档），AWS down_mbps 回 230、client up_mbps 20；复验 18.0/18.6/18.6MB/s；破云临时服务端已清理。
+- 下一步自适应思路：反馈信号换成 delivery-rate 对比 pacing / RTT 排队（loss 被 FEC 隐藏不可靠）；并先修好 pacer 的速率不足问题。
+
 ## 0.000000000000000 2026-12-25 凌晨 5：微调 —— rate@230 + FEC parity 目标 0.5%→2%
 
 - `xu/internal/fecconn/fecconn.go` `parityFor`：整组修不回概率目标 0.5% → **2%**（偶发修不回交 QUIC 正常重传）。5–6% 丢包时 m 少 1 → 线上冗余 ~1.4× → ~1.15×。
