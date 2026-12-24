@@ -2,6 +2,35 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.00 v0.7.0 已发布 + 双端已升级（2026-12-24）
+
+### GitHub
+- 授权后已推送：`github/main` 由 bfa1912（v0.4.0）更新至 v0.7.0 系列（合并 Xu、双协议脚本、修复 + 本 HANDOFF 提交）；tag `v0.7.0`。
+- Release 资产（11 个）：`xuone-server-linux-{amd64,arm64}`、`xuone-client-windows-amd64.exe`、`XuOne-client-windows-amd64.zip`、`xu-linux-{amd64,arm64}.zip`、`xu-windows-amd64.zip`、`SHA256SUMS.txt`、LICENSE*、THIRD_PARTY_NOTICES.md。
+- Actions：`release` 工作流（tag push 触发）成功。**注意**：首次 tag 打在 9817973 上，其后 main 上修了 4 个脚本 bug；为让 zip 内 bat 也是修好的版本，删除了原 v0.7.0 release/tag 并在最新 main 上重新打 tag 重发（最终 commit 见 `git log -1`）。
+
+### AWS 服务端（已升级，双协议）
+- 二进制：`/usr/local/bin/xuone-server` = **v0.7.0**（core kcp-over-tcp v1.6.1），`/usr/local/bin/xu` = **0.7.2**。
+- 配置：`/etc/xu-one/kcp.yaml` **未改动**（原 PSK、listen `[2406:da10:843f:9f01:bc57:edfe:3ee8:e7db]:4000` 保留）；`/etc/xu/server.yaml` 重新生成（listen `[::]:4433`、**新 PSK**、cc=auto、transport=auto）。
+- systemd：`xu-one.service`、`xu.service`、`xu-one-firewall.service` 均 enabled+active；**旧 drop-in 目录 `xu-one.service.d`（kco.conf/diag.conf）与 `xu.service.d` 已删除**（新 unit 已包含 AF_PACKET 与 kcp.yaml ExecStart）；`xu.service` 旧 unit 里的 443/20000/30000→4433 iptables 端口跳转钩子（/etc/xu/ports.sh）未沿用。
+- 清理（旧的不要了）：/usr/local/bin 旧 kcp-over-tcp*、xuone-server 全部旧备份、xuone-keygen、rollback 脚本；/etc/xu-one 的 v0.4 config.json/cert/keygen/bundle/备份；/etc/xu 的 ports.sh、extra_ports、server.yaml.bak.*；/tmp 旧测试文件；/root/xu-pre-v070 快照。
+- 客户端配置包：`/etc/xu-one/client-bundle/{kcp.yaml,xu-client.yaml,README.txt}`（600）。
+- 坑：AWS 的 `/tmp` 是 222MB tmpfs，之前被 /tmp/xu-repro 等旧测试文件占满导致安装下载失败（curl 23），清空后正常。DNS/GitHub API 匿名限流（原 latest_ver 用 api.github.com）已改用 /releases/latest 重定向解析。
+
+### Windows 本地（已升级，双协议）
+- `C:\Program Files\XuOne-2` 现在只有：`xuone-client.exe` v0.7.0（11,566,080）、`xu.exe` 0.7.2（11,099,648）、`kcp.yaml`、`xu-client.yaml`、`xu-one-clash-nodes.yaml`。旧 exe 备份、config.json、WinDivert、node.json、backup 目录等已全部删除。
+- 计划任务：`XuOneClient2`（TCP，SYSTEM，AtStartup）、`XuOneUdpClient`（UDP，SYSTEM，AtStartup，cmd 重定向日志 `C:\ProgramData\XuOne\logs\xu-client.log`，启动时 >10MB 轮转）。二者均 Running。
+- 验证：1081 → HTTP 204（0.18s）；10808 → HTTP 204（0.23s，xu 日志 authenticated / transport=quic）。
+- 本机的一键安装位置：`C:\Users\Administrator\xuone-upgrade\onekey-windows.bat` + `client-configs\`（含 PSK 的两份 yaml，勿外传/勿提交）。
+- **未动**：旧 v0.4 客户端（计划任务 `XuOneClient` → `C:\Program Files\XuOne`，连 `[2407:d840:21:114:514::60]:4000`，即 FlClash 的 Xu-sglite-v6 节点，属 SGLite 相关）；FlClash 配置未改（其 10808 节点名为 xu-quic-sglite、1081 为 Xu-aws-v6、10809 为 xu-quic-aws）。要清理旧 v0.4 客户端/改 FlClash 节点需用户确认。
+
+### 部署中发现并已修复的脚本 bug（均在 main）
+1. install-server.sh `latest_ver`：改用 github releases/latest 302 重定向解析（API 仅回退）。
+2. onekey-windows.bat `Download`：先走系统代理（本机 HTTPS_PROXY=127.0.0.1:7890），失败再 `--noproxy *` 直连。
+3. onekey-windows.bat：用 .NET SHA256 代替 `Get-FileHash`（本机 PSModulePath 混入 codex runtime 时该 cmdlet 缺失）。
+4. onekey-windows.bat：TCP 烟测条件加括号（PowerShell 中逗号优先级高于 -and，原写法把 TCP 项折叠成了布尔）。
+5. 约定：.bat 必须 CRLF 且 bat 头部仅 ASCII（否则 cmd 用 chcp 65001 时会错位解析）；.sh 必须 LF（.gitattributes 已固定）。
+
 ## 0.0 第二轮（2026-12-24）：合并 Xu UDP + 双协议一键脚本（仅仓库改动，未部署）
 
 - **合并**：作者自有 UDP 项目 [Xu](https://github.com/ZhMim99/Xu) v0.7.2 原样复制到 `xu/`（嵌套 Go 模块，模块名 `xu` 不改，零代码改动，便于日后同步上游）。根模块不 import 它；`xu` 单独编译 `xu` 二进制（client/server 子命令）。
