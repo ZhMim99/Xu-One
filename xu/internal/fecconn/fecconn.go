@@ -145,7 +145,11 @@ func (c *Conn) peer(a net.Addr) *peer {
 	return p
 }
 
-// parityFor 返回让“整组修不回”的概率低于 0.5% 所需的最少修复包数。
+// parityFor 返回让“整组修不回”的概率低于 2% 所需的最少修复包数。
+//
+// 原来要求 0.5%：在 5–6% 丢包时要多带 1 个修复包（10 数据 + 3–4 修复，冗余 1.3–1.4x），
+// 而在 cc: rate 定速下这部分冗余会直接吃掉有效吞吐（实测线上 27.6MB/s 只剩 ~16MB/s）。
+// 放宽到 2%：偶发修不回的那组交给 QUIC 正常重传即可（本来就有），省下的冗余换算率。
 func parityFor(n int, loss float64) int {
 	if loss < 0.002 {
 		return 0
@@ -159,7 +163,7 @@ func parityFor(n int, loss float64) int {
 			term *= float64(t-i+1) / float64(i) * loss / (1 - loss)
 			cdf += term
 		}
-		if 1-cdf < 0.005 {
+		if 1-cdf < 0.02 {
 			return m
 		}
 	}

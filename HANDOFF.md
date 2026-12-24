@@ -2,6 +2,13 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.000000000000000 2026-12-25 凌晨 5：微调 —— rate@230 + FEC parity 目标 0.5%→2%
+
+- `xu/internal/fecconn/fecconn.go` `parityFor`：整组修不回概率目标 0.5% → **2%**（偶发修不回交 QUIC 正常重传）。5–6% 丢包时 m 少 1 → 线上冗余 ~1.4× → ~1.15×。
+- AWS `/etc/xu/server.yaml`：`down_mbps: 220 → 230`（仍 `cc: rate`）；本机不变（`cc: rate`, up 20, transport udpfec）。
+- 实测（rate230 + FEC 2%）：9.13（重启首连·爬坡）/ **18.87 / 18.12 / 18.73** / UDP again **18.92** MB/s；服务端稳态 rtt 60ms、cwnd 3.46MB、线上 ~18k pkt/s=21.6MB/s；启动瞬间一次 rtt 3.48s 尖峰（lost 291→1746）后恢复。同刻 TCP 1081：4.16（波动）/ 19.14 MB/s。
+- 备注：服务端重启/重连后头 1–2 次下载会慢（6–9MB/s 爬坡，然后回到 16–19）。`XU_AUTO_DEBUG` 已清；`go test ./internal/fecconn` ok。
+
 ## 0.00000000000000 2026-12-25 凌晨 4：自研定速 cc: rate（rateCC）上线 —— UDP 追到 TCP 同一档
 
 - 新代码 `xu/internal/transport/rate_cc.go`：`rateCC`（`cc: rate`）。沿用 brutal 的定速 pacing（bps/ackRate，ackRate 下限 0.8），但加 **cwnd 硬上限 4MiB**，修掉 hysteria 的 `cwnd = bps×rtt×2` RTT 正反馈（220 曾把 cwnd 吹到 178MB → 崩塌）。`quic.go` SetCC 增加 `case "rate"`（mbps 取 down_mbps/up_mbps）。
