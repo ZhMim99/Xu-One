@@ -2,6 +2,16 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.00000000000000 2026-12-25 凌晨 4：自研定速 cc: rate（rateCC）上线 —— UDP 追到 TCP 同一档
+
+- 新代码 `xu/internal/transport/rate_cc.go`：`rateCC`（`cc: rate`）。沿用 brutal 的定速 pacing（bps/ackRate，ackRate 下限 0.8），但加 **cwnd 硬上限 4MiB**，修掉 hysteria 的 `cwnd = bps×rtt×2` RTT 正反馈（220 曾把 cwnd 吹到 178MB → 崩塌）。`quic.go` SetCC 增加 `case "rate"`（mbps 取 down_mbps/up_mbps）。
+- 部署：AWS `/etc/xu/server.yaml`：`cc: rate` + `down_mbps: 220`；本机 `xu-client.yaml`：`cc: rate` + `up_mbps: 20` + `transport: udpfec`（备份 %TEMP%\\xu-ssh\\xu-client.yaml.pre-rate）。`XU_AUTO_DEBUG` 已清。
+- 测试：
+  - **rate@220**：14.4 / 13.9 / 14.8 / 18.4 MB/s；服务端统计 rtt 58–59ms 稳、lost=0、cwnd 3.21MB（<4MiB）、线上 23k pkt/s=27.6MB/s；重启后首连 4.79（慢启动段）之后 14.4/18.4/15.4。
+  - **交替同刻对比**：UDP 17.4 vs TCP 15.5；UDP 13.7 vs TCP 19.0 → 互有胜负、同一档（线路本身 14–19 波动）。
+  - **rate@250**：不稳（rtt 5.3s、lost 2585；cwnd 被 4MiB 顶住未爆，之后恢复 19.7/18.8；前两次 5MB/s）→ 220 是当前稳定档。
+- 备注：服务端重启后第一次请求因旧连接已死会 15s 超时再重连（既有行为）。
+
 ## 0.000000000000 2026-12-25 凌晨 3：UDP 改 cc: brutal @190Mbps → 15–16.5MB/s（逼近 TCP 19.7）
 
 - 翻 journal 发现：之前 brutal@150 时稳态段 cwnd 2.33MB、rtt 62ms、lost=0、15.7k pkt/s=18.8MB/s 线上 → brutal 能跑满声明带宽（当时 curl 均值低是含爬坡）。

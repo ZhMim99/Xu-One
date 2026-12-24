@@ -195,6 +195,13 @@ func SetCC(conn *quic.Conn, cc string, mbps int) {
 	case "auto":
 		conn.SetCongestionControl(NewAutoCC(conn.InitialPacketSize()))
 		return
+	case "rate":
+		// 自研定速（brutal 内核 + cwnd 硬上限护栏），见 rate_cc.go
+		if mbps > 0 {
+			conn.SetCongestionControl(NewRateCC(conn.InitialPacketSize(), mbps))
+			return
+		}
+		fallthrough
 	case "brutal":
 		if mbps > 0 {
 			conn.SetCongestionControl(hyCC.NewBrutalSender(uint64(mbps)*125000, conn.InitialPacketSize(), false, singlogger.NOP()))
