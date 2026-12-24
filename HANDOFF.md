@@ -7,7 +7,7 @@
 ### GitHub
 - 授权后已推送：`github/main` 由 bfa1912（v0.4.0）更新至 v0.7.0 系列（合并 Xu、双协议脚本、修复 + 本 HANDOFF 提交）；tag `v0.7.0`。
 - Release 资产（11 个）：`xuone-server-linux-{amd64,arm64}`、`xuone-client-windows-amd64.exe`、`XuOne-client-windows-amd64.zip`、`xu-linux-{amd64,arm64}.zip`、`xu-windows-amd64.zip`、`SHA256SUMS.txt`、LICENSE*、THIRD_PARTY_NOTICES.md。
-- Actions：`release` 工作流（tag push 触发）成功。**注意**：首次 tag 打在 9817973 上，其后 main 上修了 4 个脚本 bug；为让 zip 内 bat 也是修好的版本，删除了原 v0.7.0 release/tag 并在最新 main 上重新打 tag 重发（最终 commit 见 `git log -1`）。
+- Actions：`release` 工作流（tag push 触发）成功。**注意**：首次 tag 打在 9817973 上，其后 main 上修了 4 个脚本 bug；为让 zip 内 bat 也是修好的版本，删除了原 v0.7.0 release/tag 并在最新 main 上重新打 tag 重发（最终 tag `v0.7.0` = `a51f3f5`，release id 495876672）。
 
 ### AWS 服务端（已升级，双协议）
 - 二进制：`/usr/local/bin/xuone-server` = **v0.7.0**（core kcp-over-tcp v1.6.1），`/usr/local/bin/xu` = **0.7.2**。
