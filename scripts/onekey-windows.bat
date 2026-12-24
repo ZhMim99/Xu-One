@@ -273,7 +273,7 @@ if (-not $DryRun) {
 }
 if (-not $NoSmoke -and -not $DryRun) {
   Start-Sleep -Seconds 3
-  foreach($t in @(@('TCP',1081,$TcpCfgOK -and $NpcapOK), @('UDP',10808,$UdpCfgOK))){
+  foreach($t in @(@('TCP',1081,($TcpCfgOK -and $NpcapOK)), @('UDP',10808,$UdpCfgOK))){
     if (-not $t[2]) { continue }
     $code = '000'
     foreach($i in 1..3){
