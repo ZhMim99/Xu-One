@@ -1,91 +1,69 @@
-// xuone-client runs on the Windows PC (also works on Linux): it exposes a
-// local SOCKS5 proxy (default 127.0.0.1:1080) and forwards every connection
-// through the FakeTCP + KCP + TLS 1.3 + smux tunnel to xuone-server.
-// On Windows it needs Administrator rights and WinDivert 2.2 (WinDivert.dll +
-// WinDivert64.sys next to the exe).
+// xuone-client runs the transplanted kcp-over-tcp client engine (FakeTCP +
+// KCP brutal + smux) and exposes a local SOCKS5 proxy.
 package main
 
 import (
-	"context"
-	"encoding/json"
-	"flag"
 	"fmt"
-	"log"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"syscall"
-	"time"
+	"strings"
 
-	"github.com/ZhMim99/Xu-One/internal/tunnel"
+	"github.com/ZhMim99/Xu-One/internal/kcoapp"
 )
 
 var version = "dev"
 
-func main() {
-	os.Exit(run())
-}
-
 func defaultConfigPath() string {
 	if exe, err := os.Executable(); err == nil {
-		return filepath.Join(filepath.Dir(exe), "config.json")
+		return filepath.Join(filepath.Dir(exe), "kcp.yaml")
 	}
-	return "config.json"
+	return "kcp.yaml"
 }
 
-func run() int {
-	configPath := flag.String("config", "", "path to config.json (default: config.json next to the exe)")
-	socks := flag.String("socks", "", "override SOCKS5 listen address, e.g. 127.0.0.1:1080")
-	check := flag.Bool("check", false, "connect once (FakeTCP handshake + TLS + smux), print the result and exit")
-	showVersion := flag.Bool("version", false, "print version and exit")
-	flag.Parse()
-
-	if *showVersion {
-		fmt.Printf("xuone-client %s\n", version)
-		return 0
+func main() {
+	args := os.Args[1:]
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "-version" || args[0] == "version") {
+		fmt.Printf("xuone-client %s (core kcp-over-tcp v1.6.1)\n", version)
+		return
 	}
-	logger := log.New(os.Stdout, "", log.LstdFlags)
-
-	path := *configPath
-	if path == "" {
-		path = defaultConfigPath()
+	if len(args) > 0 && isTopLevel(args[0]) {
+		os.Exit(kcoapp.Run(args, os.Stdout, os.Stderr))
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		logger.Printf("read config %s: %v", path, err)
-		return 1
-	}
-	var cfg tunnel.ClientConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		logger.Printf("parse config %s: %v", path, err)
-		return 1
-	}
-	if *socks != "" {
-		cfg.SocksListen = *socks
-	}
-	client, err := tunnel.NewClient(cfg, logger)
-	if err != nil {
-		logger.Printf("init: %v", err)
-		return 1
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if *check {
-		cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		defer cancel()
-		if err := client.Check(cctx); err != nil {
-			logger.Printf("check failed: %v", err)
-			return 1
+	cfgPath := ""
+	rest := make([]string, 0, len(args)+2)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-c" || a == "--c" {
+			if i+1 < len(args) {
+				cfgPath = args[i+1]
+				i++
+			}
+			continue
 		}
-		return 0
+		if a == "-config" || a == "--config" {
+			if i+1 < len(args) {
+				cfgPath = args[i+1]
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-config=") {
+			cfgPath = strings.TrimPrefix(a, "-config=")
+			continue
+		}
+		rest = append(rest, a)
 	}
+	if cfgPath == "" {
+		cfgPath = defaultConfigPath()
+	}
+	clientArgs := append([]string{"client", "-c", cfgPath}, rest...)
+	os.Exit(kcoapp.Run(clientArgs, os.Stdout, os.Stderr))
+}
 
-	if err := client.Run(ctx); err != nil {
-		logger.Printf("client: %v", err)
-		return 1
+func isTopLevel(a string) bool {
+	switch a {
+	case "client", "server", "firewall-rules", "clash-provider", "help", "-h", "--help":
+		return true
 	}
-	logger.Printf("stopped")
-	return 0
+	return false
 }

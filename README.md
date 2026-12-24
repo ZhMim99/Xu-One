@@ -1,6 +1,13 @@
 # Xu-One
 
-SOCKS5 代理隧道：**本机 SOCKS5 → smux 多路复用 → TLS 1.3（双向证书 pin）→ KCP（stream 模式）→ FakeTCP（伪装 TCP 的原始套接字 / WinDivert）→ 服务端 → 目标站点**。
+> **v0.6.0-port1 当前版本说明**：Xu-One 的数据面已直接移植自 [kcp-over-tcp](https://github.com/filefox/kcp-over-tcp) v1.6.1（AGPL-3.0，详见 `THIRD_PARTY_NOTICES.md` 与 `LICENSE`），以解决此前 v0.4/v0.5 FakeTCP+KCP 路径的实际体感慢、重传高的问题。当前核心链路为：**本机 SOCKS5 → smux v2 连接池 → KCP brutal（kcp-over-tcp fork）→ TLS 1.3 伪装 + AEAD → 有状态 FakeTCP（Linux AF_PACKET / Windows Npcap）→ 服务端 → 目标站点**。
+>
+> - 新客户端 `xuone-client v0.6.0-port1` 使用 **Npcap**（运行时需要 `wpcap.dll`）；旧版 WinDivert 说明仅对 `v0.4.x` 及更早的 legacy 二进制有效。
+> - 新配置为 YAML：`C:\Program Files\XuOne-2\kcp.yaml`（客户端）与 `/etc/xu-one/kcp.yaml`（服务端）。旧的 `config.json`、`xuone-keygen`、证书 pin/双向 TLS 仅属于历史版本；`v0.6.0-port1` 使用双方共享的 PSK + TLS 1.3 camouflage。
+> - 当前生产参数：`kcp.mode=brutal`、`mtu=1350`、`sndwnd=4096`、`rcvwnd=4096`、`bandwidth_mbps=300`、`max_bandwidth_mbps=300`、`auto_tune=false`、`auto_fec=false`、`data_shards=0/parity_shards=0`、`cipher=aes-128-gcm`、`tls.enabled=true`、`stripe_conns=auto`。
+> - 下面的协议、目录和命令章节保留为历史 v0.4/v0.5 自研实现文档，**不是** v0.6.0-port1 的当前数据面说明；当前移植代码位于 `internal/kco/`、`internal/kcoapp/` 与 `internal/kco/kcpgo/`。
+
+旧版（v0.4.x 及更早）：本机 SOCKS5 → smux 多路复用 → TLS 1.3（双向证书 pin）→ KCP（stream 模式）→ FakeTCP（伪装 TCP 的原始套接字 / WinDivert）→ 服务端 → 目标站点。
 
 - 服务端：Debian 11 x86_64（systemd + iptables/ip6tables），支持 IPv4 与 IPv6 双栈监听，raw `ip6:tcp` / `ip4:tcp` 套接字。
 - 客户端：Windows 10/11 x64（WinDivert 2.2.2），也可以直接在 FlClash 中作为本地 SOCKS5 节点使用（`xu-one-clash.yaml` 已随安装器生成）。
@@ -54,7 +61,9 @@ Xu-One/
 │   ├── README-client.txt             # 打包进 Windows zip 的使用说明
 │   └── xuone-clash.yaml              # FlClash / Mihomo 配置模板
 ├── go.mod / go.sum
-├── LICENSE                           # MIT（自写代码；未使用 AGPL 的 filefox/kcp-over-tcp 代码）
+├── LICENSE                           # AGPL-3.0（v0.6.0-port1 起整体分发许可；移植自 kcp-over-tcp）
+├── LICENSE-Xu-One-MIT                # 历史自写部分的原始 MIT 许可声明
+├── THIRD_PARTY_NOTICES.md            # kcp-over-tcp / kcp-go / 其它依赖归属与修改说明
 └── README.md
 ```
 

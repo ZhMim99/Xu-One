@@ -1,77 +1,72 @@
-// xuone-server runs on the Debian/Linux server: it listens for FakeTCP
-// segments (raw socket, needs root or CAP_NET_RAW), terminates KCP + TLS 1.3
-// (mutual certificate pinning) + smux, and proxies every stream to the TCP
-// target requested by the client.
+// xuone-server runs the transplanted kcp-over-tcp server engine (FakeTCP +
+// KCP brutal + smux).
 package main
 
 import (
-	"context"
-	"encoding/json"
-	"flag"
 	"fmt"
-	"log"
-	"net/http"
-	_ "net/http/pprof"
 	"os"
-	"os/signal"
-	"syscall"
+	"strings"
 
-	"github.com/ZhMim99/Xu-One/internal/tunnel"
+	"github.com/ZhMim99/Xu-One/internal/kcoapp"
 )
 
 var version = "dev"
 
+const defaultConfigPath = "/etc/xu-one/kcp.yaml"
+
 func main() {
-	os.Exit(run())
+	args := os.Args[1:]
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "-version" || args[0] == "version") {
+		fmt.Printf("xuone-server %s (core kcp-over-tcp v1.6.1)\n", version)
+		return
+	}
+	if len(args) > 0 && isTopLevel(args[0]) {
+		os.Exit(kcoapp.Run(args, os.Stdout, os.Stderr))
+	}
+	cfgPath := ""
+	autoFWSet := false
+	rest := make([]string, 0, len(args)+3)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-c" || a == "--c" {
+			if i+1 < len(args) {
+				cfgPath = args[i+1]
+				i++
+			}
+			continue
+		}
+		if a == "-config" || a == "--config" {
+			if i+1 < len(args) {
+				cfgPath = args[i+1]
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-config=") {
+			cfgPath = strings.TrimPrefix(a, "-config=")
+			continue
+		}
+		if a == "-auto-firewall" || strings.HasPrefix(a, "-auto-firewall=") || a == "--auto-firewall" || strings.HasPrefix(a, "--auto-firewall=") {
+			autoFWSet = true
+		}
+		rest = append(rest, a)
+	}
+	if cfgPath == "" {
+		cfgPath = defaultConfigPath
+	}
+	serverArgs := make([]string, 0, len(rest)+4)
+	serverArgs = append(serverArgs, "server", "-c", cfgPath)
+	if !autoFWSet {
+		serverArgs = append(serverArgs, "--auto-firewall=false")
+	}
+	serverArgs = append(serverArgs, rest...)
+	os.Exit(kcoapp.Run(serverArgs, os.Stdout, os.Stderr))
 }
 
-func run() int {
-	configPath := flag.String("config", "/etc/xu-one/config.json", "path to server config.json")
-	listen := flag.String("listen", "", "override listen IP (must be an address on this host)")
-	port := flag.Int("port", 0, "override fake-TCP port")
-	showVersion := flag.Bool("version", false, "print version and exit")
-	flag.Parse()
-
-	if *showVersion {
-		fmt.Printf("xuone-server %s\n", version)
-		return 0
+func isTopLevel(a string) bool {
+	switch a {
+	case "client", "server", "firewall-rules", "clash-provider", "help", "-h", "--help":
+		return true
 	}
-	logger := log.New(os.Stdout, "", log.LstdFlags)
-	if addr := os.Getenv("XU_PPROF_ADDR"); addr != "" {
-		go func() {
-			if err := http.ListenAndServe(addr, nil); err != nil {
-				logger.Printf("pprof: %v", err)
-			}
-		}()
-	}
-
-	raw, err := os.ReadFile(*configPath)
-	if err != nil {
-		logger.Printf("read config %s: %v", *configPath, err)
-		return 1
-	}
-	var cfg tunnel.ServerConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		logger.Printf("parse config %s: %v", *configPath, err)
-		return 1
-	}
-	if *listen != "" {
-		cfg.Listen = *listen
-	}
-	if *port != 0 {
-		cfg.Port = *port
-	}
-	srv, err := tunnel.NewServer(cfg, logger)
-	if err != nil {
-		logger.Printf("init: %v", err)
-		return 1
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := srv.Run(ctx); err != nil {
-		logger.Printf("server: %v", err)
-		return 1
-	}
-	logger.Printf("stopped")
-	return 0
+	return false
 }

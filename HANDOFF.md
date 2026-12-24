@@ -2,7 +2,39 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
-## 0. 当前实际部署：v0.4.2-experience 参数对齐档（2026-12-24）
+## 0. 当前实际部署：v0.6.0-port1（直接移植 kcp-over-tcp v1.6.1）
+
+- 源码分支：`port-kcp-over-tcp`；核心改动：
+  - `internal/kco/`：移植自 kcp-over-tcp v1.6.1 的 FakeTCP/rawlink/KCP brutal/stripe/TLS camouflage/smux/SOCKS5 引擎；
+  - `internal/kcoapp/`：上游 `cmd/kcp-over-tcp` 改为可导入的 `Run` 库；
+  - `internal/kco/kcpgo/`：kcp-over-tcp 的 `kcp-go` fork（原 v5.7.12，模块路径改为本仓库内部路径）；旧 `third_party/kcp-go` 保留给 legacy v0.4/v0.5 代码；
+  - `cmd/xuone-client` / `cmd/xuone-server`：薄封装，保持 `-config` 兼容并默认以对应角色启动；
+  - `go.mod`：Go 1.27.5，增加 gopacket、juju/ratelimit、yaml.v3 等上游依赖。
+- 许可证：整体改为 **AGPL-3.0**（`LICENSE`），原自写部分 MIT 声明保留在 `LICENSE-Xu-One-MIT`；`THIRD_PARTY_NOTICES.md` 记录 kcp-over-tcp 来源、版本和修改。
+- 当前二进制：
+  - 本地 `C:\Program Files\XuOne-2\xuone-client.exe` = `dist\xuone-client-v0.6.0-port1.exe`，11,562,496 bytes，SHA-256 `17E150404EF4E616B5B9C81934E5AD601FE6B45BFC57E27C929E65BEE3A3C764`；`--version` 输出 `xuone-client v0.6.0-port1 (core kcp-over-tcp v1.6.1)`。
+  - AWS `/usr/local/bin/xuone-server` = `dist\xuone-server-v0.6.0-port1-linux-amd64`，11,337,888 bytes，SHA-256 `43F4426868BEF464EDC27A8D3D124625E4013FABB4169798C3CD36DF7B6A1D78`；`--version` 输出 `xuone-server v0.6.0-port1 (core kcp-over-tcp v1.6.1)`。
+- 当前公开配置（PSK 不记录）：
+  - AWS `/etc/xu-one/kcp.yaml`：`mode=server`、`listen_addr=[2406:da10:843f:9f01:bc57:edfe:3ee8:e7db]:4000`、`cipher=aes-128-gcm`、`share_port=false`、`tls.enabled=true`（`server_names=[www.microsoft.com]`）、`kcp.mode=brutal`、`mtu=1350`、`sndwnd=4096`、`rcvwnd=4096`、`bandwidth_mbps=300`、`max_bandwidth_mbps=300`、`auto_tune=false`、`auto_fec=false`、`data_shards=0/parity_shards=0`、`brutal_max_loss=0.50`、`brutal_burst_kb=48`。
+  - 本地 `C:\Program Files\XuOne-2\kcp.yaml`：`mode=client`、`server_addr=[2406:da10:843f:9f01:bc57:edfe:3ee8:e7db]:4000`、`socks5.listen=127.0.0.1:1081`、`conn_num=1`、`stripe_conns=auto`，其余 KCP/TLS 参数与服务端一致。
+  - AWS systemd drop-in `/etc/systemd/system/xu-one.service.d/kco.conf`：覆盖 `ExecStart=/usr/local/bin/xuone-server -config /etc/xu-one/kcp.yaml`，并把 `RestrictAddressFamilies` 增加 `AF_PACKET`（纯 Go Linux AF_PACKET 后端需要）；`--auto-firewall=false` 由 wrapper 默认传入，未改端口/防火墙规则。
+  - 本地计划任务 `XuOneClient2` ACTION：`C:\Program Files\XuOne-2\xuone-client.exe -config "C:\Program Files\XuOne-2\kcp.yaml"`，SYSTEM、开机启动、无黑窗；当前端口 1081，Npcap 为运行时依赖。
+- 验证：
+  - SSH 启动日志：`server iface=ens5 ... Fake-TCP KCP server ready on [...]:4000 (cipher=aes-128-gcm tls=true kcp=brutal mtu=1350 fec=0/0)`，`systemctl is-active xu-one = active`。
+  - SOCKS5 连通：`https://www.gstatic.com/generate_204` HTTP 204，约 0.288s。
+  - 15 秒 AWS 本机回环源 `/live` 经 SOCKS5 下载：393,609,216 bytes / 15.007s，**26.22 MB/s**（约 210 Mbps；该源同时记录到 KCP 重传偏高，详见下方统计）。公网 OVH 100 MB：HTTP 200，约 18.5 MB/s（受公网路径影响，仅作参考）。
+  - 期间服务端 stats 曾记录单轮 `out=409682 retrans=78334 fast=61704 lost=16630`；当前只确认引擎可运行和吞吐达到约 26 MB/s，重传偏高的原因（300 Mbps 设置高于线路/队列承载或测试源本身）尚未排查，**不要把这组数字当成最终达标结论**。
+- 本次备份（AWS）：
+  - `/usr/local/bin/xuone-server.v0.4.2-experience.bak`（v0.4.1prod 旧二进制）
+  - `/etc/xu-one/config.v0.4.2-experience.bak.json`（旧 JSON 配置）
+  - `/etc/xu-one/kcp.yaml` 为当前新配置（含 PSK，权限 600）；`/etc/xu-one/config.json` 仍是旧 JSON 配置备份/原文件
+  - 本地：`C:\Program Files\XuOne-2\xuone-client.v0.4.1prod.bak.exe`、`config.v0.4.2-experience.bak.json`；旧 `config.json` 仍在同目录
+- 一步回退到 v0.4.1prod + v0.4.2 配置：
+  - AWS：`install -m 0755 /usr/local/bin/xuone-server.v0.4.2-experience.bak /usr/local/bin/xuone-server && rm -f /etc/systemd/system/xu-one.service.d/kco.conf && systemctl daemon-reload && systemctl restart xu-one && systemctl is-active xu-one`
+  - 本地：`Copy-Item "C:\Program Files\XuOne-2\xuone-client.v0.4.1prod.bak.exe" "C:\Program Files\XuOne-2\xuone-client.exe" -Force; Copy-Item "C:\Program Files\XuOne-2\config.v0.4.2-experience.bak.json" "C:\Program Files\XuOne-2\config.json" -Force; schtasks /End /TN XuOneClient2; schtasks /Run /TN XuOneClient2`
+- 注意：旧 `xuone-keygen`、证书 pin、WinDivert、`config.json` 属 legacy 路径，不用于 v0.6；Npcap 是当前 Windows 客户端必需运行时。
+
+## 0.1 历史：v0.4.2-experience 参数对齐档（配置档）
 
 > 本节是线上实际状态；下方 v0.5.0-test1 章节是历史测试版记录，已不在线上运行。
 
@@ -30,7 +62,7 @@
   - OVH 100 MB：HTTP 200，5.910s，约 **17.7 MB/s**。
   - 期间 AWS 日志：`rx_dropped=0`、`tx_err=0`，KCP `retrans=346` / 约 12.2 万发送段（约 0.28%）、`lost=12`；只是短烟测，不能替代用户实际浏览/直播体感。
 
-## 0.1 历史：v0.5.0-test1 测试版（2026-12-24，已不在线上）
+## 0.2 历史：v0.5.0-test1 测试版（2026-12-24，已不在线上）
 
 - 构建来源：源码与 `8bab439` 一致（仅额外包含 HANDOFF 文档提交）；未新增性能代码改动。
 - 版本号：客户端/服务端均为 `v0.5.0-test1`（`--version` 可查）。
