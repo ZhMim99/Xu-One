@@ -1,0 +1,168 @@
+# Xu-One 工作交接（2026-12-24）
+
+> 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
+
+## 1. 当前代码与配置
+
+- 项目目录：`E:\ai\Xu-one\Xu-One`
+- 代码基线提交：`8bab439`（`baseline: inflight budget idle=32, diagnostics, post-limiter catchup disabled by default`）
+- 本文件提交：在此提交之上的 HANDOFF 提交，具体哈希见 `git log -1`。
+- 仓库状态：本地 git 仓库，无远端推送；工作区干净。
+- 关键代码改动（均已包含在 `8bab439`）：
+  - `internal/tunnel/inflight_budget.go`：按需 inflight budget，`idle_window` 默认 32；`server.go`/`diag_http.go` 接线与诊断。
+  - `internal/faketcp/limiter.go`：保留可选 catch-up 限速器实现；默认关闭。
+  - `internal/tunnel/rate_limit.go`：post limiter 读取 `post_limiter_catchup_ms`，默认 0；**已移除 `XU_TEST_CATCHUP_MS` 环境变量开关**。
+  - `internal/faketcp/conn.go`：已撤销 214 包客户端上限和按包长优先队列；保留 pqueue 统计。
+  - 诊断字段：pqueue 深度/等待/阻塞、KCP 重传分类、两端包数、limiter 放行/等待/CatchupBytes、预算快照等。
+
+### 服务端配置（AWS `/etc/xu-one/config.json`，不含密钥）
+
+```json
+{
+  "port": 4000,
+  "tx_rate_kbps": 300000,
+  "kcp_send_window": 3072,
+  "kcp_window": 4096,
+  "mtu": 1200,
+  "fec_data": 10,
+  "fec_parity": 0,
+  "auto_fec": false,
+  "max_sessions": 64,
+  "inflight_budget": true,
+  "inflight_budget_alpha": 0.95,
+  "inflight_budget_global": 4096,
+  "inflight_idle_window": 32,
+  "post_limiter_catchup_ms": 0
+}
+```
+
+服务端 drop-in：`/etc/systemd/system/xu-one.service.d/diag.conf`
+
+```ini
+[Service]
+Environment=XU_DIAG_HTTP=127.0.0.1:19090
+```
+
+### 本地客户端配置
+
+- 目录：`C:\Program Files\XuOne-2`
+- `config.json` 关键公开项：server 端口 4000；`mtu=1200`、`kcp_window=4096`、`kcp_send_window=1536`、`fec_parity=0`、`tx_rate_kbps=0`；SOCKS `127.0.0.1:1081`。
+- 当前 `xuone-client.exe` 为诊断构建（11,560,448 bytes）；诊断 HTTP 为 `127.0.0.1:19091`（仅手动启动时通过环境变量设置）。
+- 本地客户端备份（同目录）：
+  - `xuone-client.stage2prod.bak.exe` / `xuone-client.stage2prod.bak2.exe`
+  - `xuone-client.preackfix.bak.exe`、`xuone-client.prechunkfix.bak.exe`、`xuone-client.prepreshaper.bak.exe`、`xuone-client.prev.exe`、`xuone-client.v033.bak.exe`、`xuone-client.v040.bak.exe`
+- 本地 `FlClash` / `FlClashCore` / `clash-verge-service` 一直运行，未关闭；测试期间未修改其配置。
+- 计划任务 `XuOneClient2` 当前为停止/Ready 状态；本地诊断 `xuone-client` 测试进程已停止。
+
+## 2. AWS 部署、备份与回退
+
+- 当前服务：`xu-one.service` active。
+- 当前部署二进制：`/usr/local/bin/xuone-server`
+  - 来源：`/tmp/xuone-server.stage6`
+  - 大小：12,441,875 bytes
+  - SHA-256：`95921d433438fc5433feef77881a7b1ab206a38e868ad1a2f040e71d07c2dd39`
+  - 对应代码：`8bab439`（构建后未再改动项目源码）
+- 主要 AWS 备份：
+  - 生产二进制：`/usr/local/bin/xuone-server.v041prod.bak`
+  - 生产配置：`/etc/xu-one/config.v041prod.bak.json`
+  - 上一诊断版二进制：`/usr/local/bin/xuone-server.stage5diag.bak`
+  - 其他历史备份：`/usr/local/bin/xuone-server.v033-prev.bak`、`.v033.bak`、`.v034.bak`
+- 回退命令（需要回退时再执行）：
+
+```bash
+systemctl stop xu-one
+cp -a /usr/local/bin/xuone-server.v041prod.bak /usr/local/bin/xuone-server
+cp -a /etc/xu-one/config.v041prod.bak.json /etc/xu-one/config.json
+# 若要求完全恢复生产且不需诊断接口，再移除下面的 diag 文件：
+# rm -f /etc/systemd/system/xu-one.service.d/diag.conf
+systemctl daemon-reload
+systemctl restart xu-one
+systemctl is-active xu-one
+```
+
+- 回退到“上一诊断版”（保留预算/诊断、但回到 catch-up 前构建）可只把 `/usr/local/bin/xuone-server.stage5diag.bak` 覆盖回 `/usr/local/bin/xuone-server` 并重启。
+- 临时源服务 `xu-source-srv`（原监听 `:18080`）已停止，二进制 `/tmp/xu-source-srv` 已删除；本地 18080 端口不再监听。源服务源码在 `%TEMP%\xu-ssh\sourcesrv\main.go`，需要复测时重新编译上传即可。
+- 当前 AWS 宿主机 iptables 含端口 4000 的 FakeTCP RST 丢弃规则：
+
+```text
+-A OUTPUT -p tcp -m tcp --sport 4000 --tcp-flags RST RST -j DROP
+```
+
+## 3. 诊断结果文件与备份
+
+- 测试脚本与日志：`C:\Users\Administrator\AppData\Local\Temp\xu-ssh\`
+  - 基础：`aws_bench.py`
+  - 预算/单轮：`stage4_budget.py`
+  - 掉速排查：`stage7_lib.py`、`diag-results-stage7.json`
+  - 最近 catch-up 对照：`stage6_catchup_ab.py`、`diag-results-catchup-ab.json`
+- 诊断 JSON 固定备份目录（项目外）：
+  `E:\ai\Xu-one-backups\2026-12-24\diag-json\`
+  - 已复制 `diag-results-*.json` 共 35 个文件（约 1.76 MB）。
+- 整个项目打包备份：
+  `E:\ai\Xu-one-backups\2026-12-24\Xu-One-2026-12-24.zip`（含 `.git`；交付时以实际文件为准）。
+
+## 4. 已实测数据
+
+### 4.1 最新掉速排查（2026-12-24，300000 kbps，单流 30 秒）
+
+所有组空闲 ping 均在 66–67 ms、0% 丢包；`FlClash` 状态全程一致（未关闭）。
+
+| 阶段 | 时间 | 速度 MB/s | 载荷 MB | 本机网卡总接收 MB | 重传率 | SRTT ms | 空闲 ping 前/后 |
+|---|---|---:|---:|---:|---:|---|---|
+| initial-t1 | 12:43:51 | **25.53** | 765.82 | 870.78 | 0.062% | 61,69,72,73（max 73） | 67 / 67 |
+| initial-t2 | 12:45:08 | 22.26 | 667.88 | 767.56 | 1.042% | 66,323,383,423（max 760） | 66.5 / 66.75 |
+| initial-t3 | 12:46:08 | **6.12** | 183.70 | 238.81 | **11.505%** | 443,488,829,833（max 1114） | 66.75 / 67 |
+| 重启本机客户端后 | 12:47:15 | **7.07** | 212.01 | 272.61 | 10.876% | 338～1017（max 1052） | 67 / 66.75 |
+| 重启 AWS xu-one 后 | 12:48:49 | **10.21** | 306.32 | 374.85 | 6.741% | 413,450,483,1129（max 1161） | 67 / 66.75 |
+| 退化期 Xu-One 复测 | 12:53:06 | **13.50** | 404.98 | 482.28 | 4.388% | 252,276,475,540（max 1122） | 66.75 / 67 |
+
+### 4.2 退化期间直连与 filefox 对比（相邻时段）
+
+| 实现 | 时间 | 速度 MB/s | 载荷 MB | 本机网卡总接收 MB | 发送 MB | 备注 |
+|---|---|---:|---:|---:|---:|---|
+| 直连（SSH 端口 51557 读同一远程源流） | 12:51:55 | **26.87** | 806.22 | 852.43 | 43.70 | 18080 本地 IPv4/IPv6 均连接超时；改用已放行 SSH 端口做直连流对比 |
+| filefox（本机 kcp-over-tcp-client，10817） | 12:51:03 | **18.38** | 551.29 | 895.75 | 21.94 | 测试时启动已有计划任务，测完已停止 |
+| Xu-One（退化期复测） | 12:53:06 | **13.50** | 404.98 | 482.28 | 1.75 | 重传 4.39%，SRTT max 1122ms |
+
+### 4.3 此前关键对照（均保存在诊断 JSON 中）
+
+- alpha=0.95、idle_window=32、回退 214 包上限后（`diag-results-step2-revcap.json`）：
+  - 单流 **25.61 MB/s，重传 0.44%**
+  - 8 并发 **22.75 MB/s，重传 2.13%**（历史调优版 filefox 8 并发约 31.24 MB/s，多并发 95% 目标仍未达到）
+- post limiter 8ms catch-up 交替 3 轮（`diag-results-catchup-ab.json`，12 组）：
+  - 第 1 轮（正常窗口）：关 单流 25.45 / 8并发 17.14，开 单流 25.25 / 8并发 21.10 MB/s；
+  - 第 2、3 轮所有组合均退化到单流约 8.7–8.9、8并发约 3.4–3.8 MB/s，重传 7%–26%，与开关无关；
+  - catch-up 开启时 post limiter 几乎不再睡眠（单流 2–564 次/30s，累计约 2–60ms），说明 post limiter 在单流下不是瓶颈，限制主要来自 pre-shaper、KCP 窗口/发送队列。
+- kcp-go v5.6.70 只读确认：`sess.go` 的 `newUDPSession`（约 224–241 行）向 `chPostProcessing`（容量 `devBacklog=2048`）非阻塞发送，满时 `default` 分支直接丢包归还 buffer。
+
+## 5. 本次掉速排查结果（只列数据支持）
+
+- **可以确定**：
+  - 退化可复现：单流从 25.53 → 22.26 → 6.12 MB/s；重传从 0.062% 升到 11.505%；SRTT 从 ≤73ms 升到几百至 1114ms。
+  - 退化时公网 ICMP ping 仍为 66–67ms、0% 丢包，说明普通 ICMP 往返路径未同步恶化。
+  - 重启本机客户端无效（仍 7.07 MB/s，10.88% 重传；且服务端短暂出现 8 个会话）。
+  - 重启 AWS xu-one 后短暂升至 10.21 MB/s，但仍远低于基线，重传 6.74%。
+  - 退化相邻时段：直连 SSH 26.87 MB/s > filefox 18.38 MB/s > Xu-One 10.21–13.50 MB/s；支持“问题集中在隧道侧而非公网直连路径”，但直连用的是 SSH 端口而非裸 HTTP。
+- **未知**：
+  - 退化的直接原因未知；未定位到具体是 KCP、FakeTCP、会话状态、限速器、客户端还是线路队列。
+  - 不能判断 filefox 18.38 MB/s 与 Xu-One 差距的稳定比例（仅一次样本）。
+  - 不能判断换端口是否恢复（未执行）。
+  - 不能判断 FlClash 是否对退化有影响（只观察保持运行，未关闭）。
+
+## 6. 未解决问题
+
+1. 隧道单流偶发从 ~25 MB/s 掉到 6–13 MB/s（伴随 KCP 重传/SRTT 暴增，但 ICMP 正常），根因未查明。
+2. 多并发（4/8）尚未达到调优版 filefox 95% 的验收目标。
+3. post limiter catch-up 已验证在单流下不是瓶颈，且默认关闭；pacer 重做（按目标时间调度、补偿超睡、限制补发、只保留一层限速）尚未实现，需等根因明确后再决定是否投入。
+4. 换端口对比尚未执行（需要改防火墙/安全组，用户要求改动前先告知）。
+
+## 7. 下次第一步：换端口对比
+
+1. 先告知用户并确认允许修改 AWS 防火墙/安全组。
+2. 选择新的 Xu-One 隧道端口（例如 4100），同步修改：
+   - AWS `/etc/xu-one/config.json` 的 `port`；
+   - AWS 安全组入站 TCP 新端口；
+   - AWS iptables OUTPUT 中 `--sport 4000` 的 RST DROP 规则改为新端口（或临时移除并确认行为）；
+   - 本地 `C:\Program Files\XuOne-2\config.json` 的 server 端口。
+3. 重启 `xu-one` 与本地客户端，等待 4 个会话并预热，然后做单流 30 秒测试；记录速度、重传率、SRTT、本机网卡 RX、隧道载荷、空闲 ping。
+4. 若正常：对比新旧端口，再决定后续；若仍退化：保持用户指定的无代码改动约束，转向会话状态/抓包定位。
