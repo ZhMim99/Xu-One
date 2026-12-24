@@ -1,10 +1,12 @@
 # Xu-One
 
-> **v0.6.1 当前版本说明**：Xu-One 的数据面已直接移植自 [kcp-over-tcp](https://github.com/filefox/kcp-over-tcp) v1.6.1（AGPL-3.0，详见 `THIRD_PARTY_NOTICES.md` 与 `LICENSE`），以解决此前 v0.4/v0.5 FakeTCP+KCP 路径的实际体感慢、重传高的问题。当前核心链路为：**本机 SOCKS5 → smux v2 连接池 → KCP brutal（kcp-over-tcp fork）→ TLS 1.3 伪装 + AEAD → 有状态 FakeTCP（Linux AF_PACKET / Windows Npcap）→ 服务端 → 目标站点**。
+> **v0.7.0 当前版本说明**：v0.7.0 在 v0.6.1 的 TCP 主链路（移植 kcp-over-tcp v1.6.1）基础上，合并了自研 UDP 项目 [Xu](https://github.com/ZhMim99/Xu) v0.7.2，形成 TCP + UDP 双协议（详见下方"双协议一键安装"）；TCP 引擎参数与 v0.6.1 相同。
 >
-> - 新客户端 `xuone-client v0.6.1` 使用 **Npcap**（运行时需要 `wpcap.dll`）；旧版 WinDivert 说明仅对 `v0.4.x` 及更早的 legacy 二进制有效。
+> **v0.6.1 版本说明**：Xu-One 的数据面已直接移植自 [kcp-over-tcp](https://github.com/filefox/kcp-over-tcp) v1.6.1（AGPL-3.0，详见 `THIRD_PARTY_NOTICES.md` 与 `LICENSE`），以解决此前 v0.4/v0.5 FakeTCP+KCP 路径的实际体感慢、重传高的问题。当前核心链路为：**本机 SOCKS5 → smux v2 连接池 → KCP brutal（kcp-over-tcp fork）→ TLS 1.3 伪装 + AEAD → 有状态 FakeTCP（Linux AF_PACKET / Windows Npcap）→ 服务端 → 目标站点**。
+>
+> - 新客户端 `xuone-client v0.7.0` 使用 **Npcap**（运行时需要 `wpcap.dll`）；旧版 WinDivert 说明仅对 `v0.4.x` 及更早的 legacy 二进制有效。
 > - 新配置为 YAML：`C:\Program Files\XuOne-2\kcp.yaml`（客户端）与 `/etc/xu-one/kcp.yaml`（服务端）。旧的 `config.json`、`xuone-keygen`、证书 pin/双向 TLS 仅属于历史版本；`v0.6.x` 使用双方共享的 PSK + TLS 1.3 camouflage。
-> - 当前生产参数（`v0.6.1`，依据实测重传/速度选择）：`kcp.mode=brutal`、`mtu=1350`、`sndwnd=4096`、`rcvwnd=4096`、`bandwidth_mbps=300`、`max_bandwidth_mbps=300`、**`auto_tune=true`**、`auto_fec=false`、`data_shards=0/parity_shards=0`、`cipher=aes-128-gcm`、`tls.enabled=true`、`stripe_conns=auto`。
+> - 当前生产参数（`v0.6.1` 起沿用至 `v0.7.0`，依据实测重传/速度选择）：`kcp.mode=brutal`、`mtu=1350`、`sndwnd=4096`、`rcvwnd=4096`、`bandwidth_mbps=300`、`max_bandwidth_mbps=300`、**`auto_tune=true`**、`auto_fec=false`、`data_shards=0/parity_shards=0`、`cipher=aes-128-gcm`、`tls.enabled=true`、`stripe_conns=auto`。
 >   - 实测：固定 300 Mbps（`auto_tune=false`）单流约 25.8 MB/s，但重传约 13.7%；开启 `auto_tune=true` 后约 **25.1 MB/s**、重传约 **4.8%**（20 秒 AWS 本机回环源测试，5 秒统计区间峰值）。实测明细见 `HANDOFF.md`。
 > - Windows 客户端后台运行时将日志写入 `C:\ProgramData\XuOne\logs\client.log`（超过 10 MB 自动轮转 `.1`），可用 `XUONE_LOG_FILE` 覆盖路径；防火墙抑制规则名使用独立的 `xuone-in` / `xuone-out`，不会覆盖 kcp-over-tcp 的规则。
 > - 下面的协议、目录和命令章节保留为历史 v0.4/v0.5 自研实现文档，**不是** v0.6.x 的当前数据面说明；当前移植代码位于 `internal/kco/`、`internal/kcoapp/` 与 `internal/kco/kcpgo/`，配置模板见 `scripts/kcp-server.example.yaml` 与 `scripts/kcp-client.example.yaml`。
