@@ -138,7 +138,7 @@ func tuneUDPBuffers(pc *net.UDPConn) {
 
 func fecQUICConfig() *quic.Config {
 	c := quicConfig()
-	c.InitialPacketSize = 1200 // 线上再加 fecconn.Overhead 字节
+	c.InitialPacketSize = 1400 // 线上 + fecconn.Overhead(18) = 1418，加 IP/UDP 头 < 1500；包大→pps 少、头开销小
 	c.DisablePathMTUDiscovery = true
 	return c
 }

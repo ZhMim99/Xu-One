@@ -81,7 +81,7 @@ func (c *rateCC) OnAppLimited(bytesInFlight congestion.ByteCount)    { c.inner.O
 const (
 	rateAdaptInitBps    = 8 << 20  // 起步 8MB/s = 64Mbps
 	rateAdaptMinBps     = 1 << 20  // 下限 1MB/s
-	rateAdaptMaxBps     = 26 << 20 // 上限 26MB/s (208Mbps，线上 ~232Mbps)：再高（30MB/s→线上 ~268Mbps）会周期触发线路 UDP 限速/丢包，~10s 才恢复
+	rateAdaptMaxBps     = 30 << 20 // 探测上限 30MB/s（实测：pps 26800 左右起会触发线路 UDP 限速；MTU 1400 后同吞吐 pps 降到 ~22000）
 	rateAdaptInterval   = 250 * time.Millisecond
 	rateAdaptMinSample  = 40   // 每窗口至少这么多 ack+lost 包才判定
 	rateAdaptHiLoss     = 0.06 // 丢包超过 6% 判拥塞
