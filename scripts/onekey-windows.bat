@@ -454,6 +454,16 @@ if (-not $NoSmoke -and -not $DryRun) {
   }
 }
 
+# ---------- 重新拉起其它节点任务 (-Node 建的) ----------
+if (-not $DryRun) {
+  try {
+    Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match '^XuOne(Client|UdpClient)-' } | ForEach-Object {
+      & schtasks.exe /Run /TN $_.TaskName | Out-Null
+      Info ('  已重启节点任务: ' + $_.TaskName)
+    }
+  } catch {}
+}
+
 # ---------- 汇总 ----------
 Write-Host ''
 Info '================ 安装/升级汇总 ================'
