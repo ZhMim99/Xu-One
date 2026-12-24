@@ -278,7 +278,7 @@ else
         [ -n "$XU_VER" ] && fetch_gh "$REPO_XU" "releases/download/$XU_VER/xu-linux-$ARCH.zip" "$TMP/xu.zip"
       fi
       if ! command -v unzip >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
-        pkg_install unzip >/dev/null 2>&1 || true
+        pkg_install unzip >/dev/null 2>&1 || pkg_install python3 >/dev/null 2>&1 || true
       fi
       if extract_zip "$TMP/xu.zip" "$TMP/xupkg"; then
         found="$(find "$TMP/xupkg" -name "xu-linux-$ARCH" -o -name "xu" | head -1)"
