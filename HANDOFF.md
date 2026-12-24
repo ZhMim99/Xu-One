@@ -2,6 +2,25 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.00000000 2026-12-24 深夜 2：UDP 吞吐调优（结论 + 本机改 transport: udpfec）
+
+**基线（同一时刻同文件 OVH 100MB）**：TCP 1081 ≈ **19.1–19.7 MB/s**；UDP 10808（udpfec）≈ **10.6–12.4 MB/s**（约 TCP 的 57%）；客户端 xu.exe CPU ≈ 33% 单核（非瓶颈）。
+
+**调优实验（均无净收益，已回滚）**：
+- cwnd 上限 1MiB → 2MiB：服务端 cwnd 顶 2,097,152 后 RTT 246ms→4.2s 才回落（靠丢包 1074 拉回），均速 9MB/s，更差。
+- 1MiB → 4MiB：RTT 3.7s→7.7s，watchdog 判静默回退（重演旧病）。
+- **1MiB 即甜点**（= v0.7.1 状态，已 git checkout 还原，auto_cc.go 未改动）。
+- `cc: brutal`（服务端 down_mbps 150 / 客户端 up_mbps 20）：10.4–11.5MB/s，与 auto 持平（已还原 cc auto）。
+- FEC parity 目标 0.5%→2% 只省 10% 冗余（2% 丢包 1.2x→1.1x），收益小，未改。
+
+**体感慢的主因**：auto 模式连上后先在纯 QUIC 跑 12–16 秒（约 1.4MB/s，等丢包窗口达标才切 udpfec）；watchdog 回退后还有 15 分钟冷却期全程 QUIC（1.4MB/s）。
+
+**变更（仅本机配置，服务端不动）**：
+- `C:\Program Files\XuOne-2\xu-client.yaml`：`transport: auto` → `transport: udpfec`（锁定，跳过 QUIC 爬坡；重启任务后立即 10.85–11.78MB/s）。
+- 备份：`%TEMP%\xu-ssh\xu-client.yaml.pre-locked`；回退 auto 改回一行即可。
+- 代价：锁定后无 auto 的 watchdog 自动回退（如再遇 udpfec 故障需手动改回 auto）。
+- 服务端 `/etc/xu/server.yaml` 仍 cc: auto + transport: auto（可接受 udpfec 客户端）；`XU_AUTO_DEBUG` 已清；client 任务动作未变（无 debug 前缀）。
+
 ## 0.0000000 2026-12-24 夜：发布 v0.7.1 + 一键脚本改用自家 Release 的 xu + git 免弹窗
 
 - **v0.7.1**（tag 指向本提交）：发布说明 docs/releases/v0.7.1.md；xu 内置 fork = 0.7.3-xuone.1（含 cwnd 上限、FEC watchdog、socket 缓冲、流控泄漏修复）；xuone-server 主链路未改。
