@@ -10,6 +10,8 @@ rem    next to this bat or in update\ ; otherwise downloads latest
 rem    GitHub Release automatically.
 rem  Configs: put server-generated kcp.yaml / xu-client.yaml into
 rem    client-configs\ ; they are installed with backup of old ones.
+rem  Extra server node: onekey-windows.bat -Node <name>  (reads client-configs-<name>\, uses local 1082/10809,
+rem    creates tasks XuOneClient-<name> / XuOneUdpClient-<name>, adds FlClash nodes xu-<name>-tcp / xu-<name>-udp)
 rem  Switches: -DryRun (plan only)  -LocalOnly (no download)
 rem            -NoSmoke (skip connectivity test)
 rem ============================================================
@@ -121,6 +123,118 @@ function Ensure-Task($name, $exe, $arg){
   Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 }
 
+# ================= 追加节点模式 (-Node <name>) =================
+# 用途: 已有主节点(1081/10808)后, 用第二台服务器(如破云)的配置再装一套本地客户端。
+#   onekey-windows.bat -Node brea            # 读 client-configs-brea\ , 本地端口 1082(TCP)/10809(UDP)
+#   onekey-windows.bat -Node brea -TcpPort 1083 -UdpPort 10810
+$NodeName = $null
+if ($ArgsRaw -match '-Node\s+([A-Za-z0-9_\-]+)') { $NodeName = $Matches[1] }
+if ($NodeName) {
+  $TcpPort = 1082; $UdpPort = 10809
+  if ($ArgsRaw -match '-TcpPort\s+(\d+)') { $TcpPort = [int]$Matches[1] }
+  if ($ArgsRaw -match '-UdpPort\s+(\d+)') { $UdpPort = [int]$Matches[1] }
+  $NTcp    = 'xu-' + $NodeName + '-tcp'
+  $NUdp    = 'xu-' + $NodeName + '-udp'
+  $nTcpTask = 'XuOneClient-' + $NodeName
+  $nUdpTask = 'XuOneUdpClient-' + $NodeName
+  $nTcpCfg  = Join-Path $InstallDir ('kcp-' + $NodeName + '.yaml')
+  $nUdpCfg  = Join-Path $InstallDir ('xu-client-' + $NodeName + '.yaml')
+  $nCfgSrc  = Join-Path $BatDir ('client-configs-' + $NodeName)
+  $nTcpLog  = Join-Path $LogDir ('client-' + $NodeName + '.log')
+  $nUdpLog  = Join-Path $LogDir ('xu-client-' + $NodeName + '.log')
+  $nTcpExe  = Join-Path $InstallDir 'xuone-client.exe'
+  $nUdpExe  = Join-Path $InstallDir 'xu.exe'
+  Info ('追加节点模式: ' + $NodeName + '  TCP 127.0.0.1:' + $TcpPort + ' / UDP 127.0.0.1:' + $UdpPort)
+  if (-not (Test-Path $nCfgSrc)) { Die ('缺少配置目录 ' + $nCfgSrc + '（把该服务器 client-bundle 里的 kcp.yaml 与 xu-client.yaml 放进去）') }
+  foreach($need in @('kcp.yaml','xu-client.yaml')) {
+    if (-not (Test-Path (Join-Path $nCfgSrc $need))) { Die ('缺少 ' + (Join-Path $nCfgSrc $need)) }
+  }
+  if (-not (Test-Path $nTcpExe)) { Die '本机还没装 xuone-client.exe：先不带 -Node 跑一次本脚本' }
+  if (-not (Test-Path $nUdpExe)) { Die '本机还没装 xu.exe：先不带 -Node 跑一次本脚本' }
+  $nTcpSrc = [IO.File]::ReadAllText((Join-Path $nCfgSrc 'kcp.yaml'))
+  $nUdpSrc = [IO.File]::ReadAllText((Join-Path $nCfgSrc 'xu-client.yaml'))
+  if ($nTcpSrc -notmatch 'listen:\s*"?127\.0\.0\.1:\d+') { Die ('kcp.yaml 里没找到 socks5 listen 127.0.0.1:<port>') }
+  if ($nUdpSrc -notmatch 'socks5:\s*"?127\.0\.0\.1:\d+') { Die ('xu-client.yaml 里没找到 socks5: "127.0.0.1:<port>"') }
+  if ($DryRun) {
+    Info ('  [DryRun] 将写入 ' + $nTcpCfg + ' (listen 127.0.0.1:' + $TcpPort + ') 与 ' + $nUdpCfg + ' (socks5 127.0.0.1:' + $UdpPort + ')')
+    Info ('  [DryRun] 将创建任务 ' + $nTcpTask + ' / ' + $nUdpTask + ' 并在 FlClash 添加 ' + $NTcp + ' / ' + $NUdp)
+    exit 0
+  }
+  New-Item -ItemType Directory -Force -Path $LogDir, $BackupDir | Out-Null
+  foreach($f in @($nTcpCfg, $nUdpCfg)) { if (Test-Path $f) { Copy-Item -LiteralPath $f -Destination $BackupDir -Force } }
+  $nTcpOut = [regex]::Replace($nTcpSrc, '(?m)^(\s*listen:\s*"?127\.0\.0\.1:)\d+', ('${1}' + $TcpPort))
+  $nUdpOut = [regex]::Replace($nUdpSrc, '(?m)^(\s*socks5:\s*"?127\.0\.0\.1:)\d+', ('${1}' + $UdpPort))
+  [IO.File]::WriteAllText($nTcpCfg, $nTcpOut, (New-Object System.Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllText($nUdpCfg, $nUdpOut, (New-Object System.Text.UTF8Encoding($false)))
+  Info ('  写入 ' + $nTcpCfg + ' 与 ' + $nUdpCfg)
+  & cmd.exe /c ('schtasks /End /TN "' + $nTcpTask + '" >nul 2>&1')
+  & cmd.exe /c ('schtasks /End /TN "' + $nUdpTask + '" >nul 2>&1')
+  Start-Sleep -Milliseconds 800
+  Ensure-Task $nTcpTask $nTcpExe ('-config "' + $nTcpCfg + '"')
+  $nUdpArg = '/c ""' + $nUdpExe + '" client -c "' + $nUdpCfg + '" >> "' + $nUdpLog + '" 2>&1"'
+  Ensure-Task $nUdpTask (Join-Path $env:SystemRoot 'System32\cmd.exe') $nUdpArg
+  & schtasks.exe /Run /TN $nTcpTask | Out-Null
+  & schtasks.exe /Run /TN $nUdpTask | Out-Null
+  Info ('  已创建并启动任务 ' + $nTcpTask + ' / ' + $nUdpTask)
+  # ---- FlClash 自动加节点 ----
+  $flDir = Join-Path $env:APPDATA 'com.follow\clash\profiles'
+  $flHit = 0
+  if (Test-Path $flDir) {
+    foreach($ff in (Get-ChildItem $flDir -Filter *.yaml -File -ErrorAction SilentlyContinue)) {
+      $raw = [IO.File]::ReadAllText($ff.FullName)
+      if ($raw -notmatch 'xu-one-tcp') { continue }
+      $flHit++
+      if ($raw -match ('name:\s*"?' + [regex]::Escape($NUdp) + '"?\s*,')) { Info ('  FlClash 已有 ' + $NUdp + ', 跳过 ' + $ff.Name); continue }
+      $txt = $raw -replace "`r`n", "`n"
+      $lines = New-Object 'System.Collections.Generic.List[string]'
+      $lines.AddRange([string[]]($txt -split "`n"))
+      $pi = -1
+      for ($k = 0; $k -lt $lines.Count; $k++) { if ($lines[$k] -match '^\s*-\s*\{?\s*name:\s*"?xu-udp"?\s*[,}]') { $pi = $k; break } }
+      if ($pi -lt 0) { Warn ('  ' + $ff.Name + ': 未找到 xu-udp 节点定义, 跳过 FlClash 自动添加'); continue }
+      $pe = $pi
+      if ($lines[$pi] -notmatch '\}') { for ($k = $pi + 1; $k -lt $lines.Count; $k++) { if ($lines[$k] -match '\}') { $pe = $k; break } } }
+      $ins = New-Object 'System.Collections.Generic.List[string]'
+      foreach($pair in @(@($NTcp, $TcpPort), @($NUdp, $UdpPort))) {
+        $ins.Add('  - {name: "' + $pair[0] + '",')
+        $ins.Add('     type: socks5,')
+        $ins.Add('     server: 127.0.0.1,')
+        $ins.Add('     port: ' + $pair[1] + ',')
+        $ins.Add('     udp: false}')
+      }
+      $lines.InsertRange($pe + 1, $ins)
+      $gj = -1; $indent = '      '
+      for ($k = 0; $k -lt $lines.Count; $k++) { if ($lines[$k] -match '^(\s*)-\s*xu-udp\s*$') { $gj = $k; $indent = $Matches[1]; break } }
+      if ($gj -ge 0) {
+        $ins2 = New-Object 'System.Collections.Generic.List[string]'
+        $ins2.Add($indent + '- ' + $NTcp)
+        $ins2.Add($indent + '- ' + $NUdp)
+        $lines.InsertRange($gj + 1, $ins2)
+      } else { Warn '  未在分组里找到 "- xu-udp", 节点已加但未加入分组（请在 FlClash 里手动加入组）' }
+      Copy-Item -LiteralPath $ff.FullName -Destination (Join-Path $BackupDir ('flclash-' + $ff.Name)) -Force
+      [IO.File]::WriteAllText($ff.FullName, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+      Info ('  已在 FlClash 配置写入节点: ' + $NTcp + ' / ' + $NUdp + '  (' + $ff.Name + ', 原文件已备份)')
+    }
+  }
+  if ($flHit -eq 0) { Warn '  没找到含 xu-one-tcp 的 FlClash 配置, 请手动添加 SOCKS5 节点 127.0.0.1:' + $TcpPort + ' / ' + $UdpPort }
+  # ---- 烟测 ----
+  if (-not $NoSmoke) {
+    Start-Sleep -Seconds 3
+    foreach($t in @(@('TCP', $TcpPort), @('UDP', $UdpPort))) {
+      $code = '000'
+      foreach($i in 1..3) {
+        $code = & curl.exe -s -o NUL -w '%{http_code}' --socks5-hostname ('127.0.0.1:' + $t[1]) --max-time 12 https://www.gstatic.com/generate_204
+        if ($code -eq '204') { break }
+        Start-Sleep -Seconds 2
+      }
+      if ($code -eq '204') { Info ('  ' + $t[0] + ' 烟测通过 (HTTP 204, 端口 ' + $t[1] + ')') }
+      else { Warn ('  ' + $t[0] + ' 烟测失败 (code=' + $code + '): 检查服务器/安全组/配置') }
+    }
+  }
+  Info '=============================================='
+  Info ('  节点 ' + $NodeName + ' 已就绪: FlClash 里重新载入配置(或重启 FlClash)后即可选 ' + $NTcp + ' / ' + $NUdp)
+  Info '=============================================='
+  exit 0
+}
 Info ('安装目录: ' + $InstallDir)
 if ($DryRun) { Warn 'DryRun 模式: 只打印计划, 不做任何改动' }
 if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $Work | Out-Null }

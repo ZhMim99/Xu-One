@@ -2,6 +2,18 @@
 
 > 仅记录公开配置、部署/回退步骤和实测数据；**不含 PSK、证书私钥、密码、SSH 凭据**。
 
+## 0.000000000000000000 2026-12-25 凌晨 8：MTU 1400 + 自适应放宽 RTT 判据；一键脚本适配新配置；破云节点上线
+
+- `xu/internal/transport/quic.go`：`fecQUICConfig` `InitialPacketSize` 1200 → **1400**（线上 1418 + IP/UDP 头 < 1500）。同吞吐 pps 降 ~14%，头开销更小。
+- `xu/internal/transport/rate_cc.go`：
+  - `rateAdaptMaxBps` 26 → **30MB/s**（MTU 变大后 pps 从 ~26.3k 降到 ~22k，之前“≥230Mbps/26.5k pps 触发线路 UDP 限速”的担心待再观察）。
+  - RTT 排队判据 `srtt > 1.5×minRTT` → **2×minRTT**；`delivered×1.05` 硬收口只在**连续 2 个 down 窗口**时触发。原因：破云 RTT 190ms，1.5× 阈值被抖动（260–330ms）反复触发，bps 一直 3→1→3 锯齿，单流只有 1.6–1.9MB/s。放宽后破云 UDP **5.3 / 7.6 MB/s**（同刻破云 TCP 7.4）。
+  - AWS 复测（新包）：15.4 / 15.8 / 15.2 / 15.5 / **20.0** MB/s，无回退。
+- `scripts/install-server.sh`：默认 `XU_CC=rate`（自适应定速）+ 生成 `down_mbps: 0`；客户端配置包 `transport: udpfec` + `up_mbps: 0`；`XU_CC` 允许 `rate`。
+- `scripts/onekey-windows.bat`：新增 **追加节点模式** `onekey-windows.bat -Node <name>`：读 `client-configs-<name>\{kcp.yaml,xu-client.yaml}`，把本地端口改写成 1082(TCP)/10809(UDP)（可 `-TcpPort/-UdpPort` 覆盖），写 `kcp-<name>.yaml`/`xu-client-<name>.yaml`，建任务 `XuOneClient-<name>`/`XuOneUdpClient-<name>`（日志 `client-<name>.log`/`xu-client-<name>.log`），并**自动把节点写进 FlClash 配置**（profiles/*.yaml 里含 xu-one-tcp 的那份，备份后插入 `xu-<name>-tcp`/`xu-<name>-udp` 到 proxies 与 🚀 节点选择 组），最后烟测 204。
+- **破云已上线**（用更新后的 install-server.sh，`XU_ADDR=38.247.26.28`）：`/etc/xu-one/kcp.yaml` TCP 4000、`/etc/xu/server.yaml` UDP 4433（cc: rate + down_mbps: 0），`xu-one.service`/`xu.service` active；破云 INPUT policy accept，无需改防火墙。客户端配置包在 `/etc/xu-one/client-bundle`；本地已放 `C:\\Users\\Administrator\\xuone-upgrade\\client-configs-brea\\`，并已跑 `onekey-windows.bat -Node brea` → 任务 XuOneClient-brea（1082）/ XuOneUdpClient-brea（10809）运行中，FlClash profile 已含 xu-brea-tcp / xu-brea-udp（需在 FlClash 里重新载入）。
+- 本地 `C:\\Program Files\\XuOne-2\\` 现为：xu.exe 终版、xu-client.yaml（AWS udp 10808）、xu-client-brea.yaml（破云 10809）、kcp-brea.yaml（破云 1082）。
+
 ## 0.00000000000000000 2026-12-25 凌晨 7：自适应定速档 v3 完成（cc: rate + 0 → 自适应，AWS 生效）
 
 - `xu/internal/transport/rate_cc.go` 自适应档定稿（`cc: rate` 且 down_mbps/up_mbps = 0）：

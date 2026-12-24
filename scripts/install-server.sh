@@ -16,8 +16,9 @@
 #
 # 环境变量:
 #   XUONE_PORT=4000    Xu-One TCP 端口        XU_PORT=4433      Xu UDP 端口
-#   XUONE_MBPS=300     KCP brutal 带宽声明    XU_CC=auto        Xu 拥塞控制
-#   XU_TRANSPORT=auto  Xu 传输通道           XUONE_PSK/XU_PSK  指定 PSK
+#   XUONE_MBPS=300     KCP brutal 带宽声明    XU_CC=rate        Xu 拥塞控制 (rate=自适应定速, 默认)
+#   XU_TRANSPORT=auto  Xu 服务端通道         XU_CLIENT_TRANSPORT=udpfec  客户端通道(udpfec|quic|auto)
+#   XUONE_PSK/XU_PSK   指定 PSK
 #   XUONE_VER=vX.Y.Z   指定 Xu-One 版本      XU_VER=vX.Y.Z     指定 Xu 版本
 #   XUONE_BRANCH=main  源码编译分支          XU_MIRROR=1       GitHub 加速镜像
 #   XU_ADDR=1.2.3.4    客户端配置里填的服务器公网地址（默认自动探测）
@@ -41,8 +42,9 @@ GO_DL_VER="go1.27.5"
 XUONE_PORT="${XUONE_PORT:-4000}"
 XU_PORT="${XU_PORT:-4433}"
 XUONE_MBPS="${XUONE_MBPS:-300}"
-XU_CC="${XU_CC:-auto}"
+XU_CC="${XU_CC:-rate}"
 XU_TRANSPORT="${XU_TRANSPORT:-auto}"
+XU_CLIENT_TRANSPORT="${XU_CLIENT_TRANSPORT:-udpfec}"
 XUONE_PSK="${XUONE_PSK:-}"
 XU_PSK="${XU_PSK:-}"
 XUONE_VER="${XUONE_VER:-}"
@@ -178,8 +180,9 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) die "不支持的架构: $(uname -m)" ;;
 esac
-case "$XU_CC" in auto|bbr|brutal|cubic) ;; *) die "XU_CC 仅支持 auto|bbr|brutal|cubic" ;; esac
+case "$XU_CC" in rate|auto|bbr|brutal|cubic) ;; *) die "XU_CC 仅支持 rate(默认,自适应定速)|auto|bbr|brutal|cubic" ;; esac
 case "$XU_TRANSPORT" in auto|quic|udpfec) ;; *) die "XU_TRANSPORT 仅支持 auto|quic|udpfec" ;; esac
+case "$XU_CLIENT_TRANSPORT" in auto|quic|udpfec) ;; *) die "XU_CLIENT_TRANSPORT 仅支持 udpfec|quic|auto" ;; esac
 
 TMP="$(mktemp -d /tmp/xu-one-install.XXXXXX)"
 cleanup(){ rm -rf "$TMP"; }
@@ -354,7 +357,8 @@ else
     echo "auth_window: 30"
     echo "dial_timeout: 10"
     echo "cc: $XU_CC"
-    [ "$XU_CC" = brutal ] && echo "down_mbps: ${XU_MBPS:-40}"
+    # rate 档: down_mbps: 0 = 自适应（1-30MB/s AIMD）；brutal 档: 固定 Mbps
+    if [ "$XU_CC" = brutal ]; then echo "down_mbps: ${XU_MBPS:-40}"; elif [ "$XU_CC" = rate ]; then echo "down_mbps: 0"; fi
     echo "transport: $XU_TRANSPORT"
   } > "$CONF_XU/server.yaml"
   chmod 0600 "$CONF_XU/server.yaml"
@@ -547,7 +551,8 @@ insecure: true
 socks5: "127.0.0.1:10808"
 auth_window: 30
 cc: $XU_CC
-transport: $XU_TRANSPORT
+up_mbps: 0
+transport: $XU_CLIENT_TRANSPORT
 EOF
 
 cat > "$BUNDLE_DIR/README.txt" <<EOF
@@ -558,6 +563,7 @@ Windows 客户端一键安装/升级:
    - TCP 客户端需要 Npcap (https://npcap.com/#download)
    - UDP 客户端零驱动依赖
 4. FlClash 里添加两个 SOCKS5 节点: 127.0.0.1:1081 (TCP) / 127.0.0.1:10808 (UDP)
+   多台服务器: 第二台起用 onekey-windows.bat -Node <名字> 安装（见脚本内说明）
 
 服务器管理:
   systemctl status xu-one xu
@@ -570,7 +576,7 @@ cat <<EOF
 
 $(echo -e "${GREEN}================ Xu-One 双协议服务端安装完成 ================${PLAIN}")
 Xu-One TCP : [::]:$XUONE_PORT  (FakeTCP+KCP brutal ${XUONE_MBPS}Mbps auto_tune, TLS 伪装)
-Xu     UDP : [::]:$XU_PORT  (QUIC cc=$XU_CC transport=$XU_TRANSPORT)
+Xu     UDP : [::]:$XU_PORT  (QUIC cc=$XU_CC, 服务端 transport=$XU_TRANSPORT, 客户端 transport=$XU_CLIENT_TRANSPORT)
 客户端地址 : $XU_ADDR
 服务       : xu-one.service / xu.service  (均 active, 开机自启)
 

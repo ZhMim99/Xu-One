@@ -274,9 +274,11 @@ func (c *adaptiveRateCC) OnCongestionEventEx(priorInFlight congestion.ByteCount,
 		// 下载结束/请求间隙发的很少，此时 delivered 骤降是"没数据可发"，不能当拥塞。
 		busy := sentRate >= c.bps*rateAdaptBusyFrac
 		down := loss > rateAdaptHiLoss
+		// 排队信号：srtt 超过 2×minRTT 才算队列在堆。
+		// 1.5× 对高 RTT（破云 190ms）太敏感：抖到 260-330ms 就判拥塞，bps 反复 3→1→3 锯齿。
 		if !down && busy && c.rtt != nil {
-			if minRTT, srtt := c.rtt.MinRTT(), c.rtt.SmoothedRTT(); minRTT > 0 && srtt > minRTT+minRTT/2 {
-				down = true // RTT 排到 1.5×minRTT 以上：队列在堆
+			if minRTT, srtt := c.rtt.MinRTT(), c.rtt.SmoothedRTT(); minRTT > 0 && srtt > 2*minRTT {
+				down = true
 			}
 		}
 		// 发得出去但投递不回来（链路丢/瓶颈）也视为拥塞。
@@ -290,8 +292,9 @@ func (c *adaptiveRateCC) OnCongestionEventEx(priorInFlight congestion.ByteCount,
 			c.downStreak++
 			if c.downStreak <= rateAdaptMaxCuts {
 				c.bps *= rateAdaptDown
-				// 饱和窗口里投递率远低于目标：直接收到实测投递率附近，避免慢慢锯
-				if busy && delivered > 0 && delivered*1.05 < c.bps {
+				// 连续两个窗口都拥塞、且饱和窗口里投递率远低于目标：才直接收到实测投递率附近。
+				// 单个窗口投递率受抖动影响大（高 RTT 时尤其），只靠 ×0.85。
+				if c.downStreak >= 2 && busy && delivered > 0 && delivered*1.05 < c.bps {
 					c.bps = delivered * 1.05
 				}
 			}
