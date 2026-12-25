@@ -91,6 +91,14 @@ const (
 	rateAdaptMaxCuts    = 4    // 连续降速最多这么多次：超过说明是线路中断而非拥塞，不再往地板砍
 	rateAdaptBusyFrac   = 0.80 // 窗口内实际发送 >= bps×该比例才算"饱和窗口"
 	rateAdaptPacerDelay = 4 * time.Millisecond
+
+	// 解卡：持续发送、inflight 顶满且超过该时长没有新 ACK 时，判为链路冻结
+	// （如 AWS ENA 突发额度耗尽/线路侧对持续高码率 UDP 限速：网卡停发、ACK
+	// 不回、cwnd 顶死、srtt 越拉越大、PTO 越退越长，实测 ~8-10s 才自然恢复）。
+	// 触发即硬重置：清 pacing 桶 + 放行少量 cwnd 外探测包，每 ackTimeout 再探
+	// 一次，让冻结提前唤醒，而不是干等 PTO。
+	rateStuckAckTimeout   = 500 * time.Millisecond
+	rateStuckProbePackets = 8 // 每次解卡重置放行的 cwnd 外探测包数
 )
 
 type adaptiveRateCC struct {
@@ -111,6 +119,10 @@ type adaptiveRateCC struct {
 	winSentByte uint64 // 窗口内实际发出的字节（OnPacketSent 累计）
 	winSentPkts uint64
 	downStreak  int // 连续被判 down 的窗口数
+
+	lastAckTime    monotime.Time // 最近一次收到 ACK 的 monotime（OnPacketAcked）
+	stuckProbeLeft int           // 当前解卡窗口内还允许发出的 cwnd 外探测包数
+	stuckResetAt   monotime.Time // 上次解卡重置时刻，节流为每 ackTimeout 最多重置一次
 
 	lastInFlight atomic.Int64
 }
@@ -193,6 +205,10 @@ func (c *adaptiveRateCC) HasPacingBudget(now monotime.Time) bool {
 
 func (c *adaptiveRateCC) OnPacketSent(sentTime monotime.Time, bytesInFlight congestion.ByteCount, pn congestion.PacketNumber, bytes congestion.ByteCount, isRetransmittable bool) {
 	c.mu.Lock()
+	c.checkStuckLocked(sentTime)
+	if c.stuckProbeLeft > 0 {
+		c.stuckProbeLeft--
+	}
 	c.winSentByte += uint64(bytes)
 	c.winSentPkts++
 	budget := c.budgetLocked(sentTime)
@@ -207,12 +223,25 @@ func (c *adaptiveRateCC) OnPacketSent(sentTime monotime.Time, bytesInFlight cong
 
 func (c *adaptiveRateCC) CanSend(bytesInFlight congestion.ByteCount) bool {
 	c.lastInFlight.Store(int64(bytesInFlight))
+	c.mu.Lock()
+	probe := c.stuckProbeLeft > 0
+	c.mu.Unlock()
+	if probe {
+		return true // 解卡窗口的探测包不受 cwnd 限制
+	}
 	return bytesInFlight < c.GetCongestionWindow()
 }
 
 func (c *adaptiveRateCC) MaybeExitSlowStart() {}
 
 func (c *adaptiveRateCC) OnPacketAcked(n congestion.PacketNumber, acked, prior congestion.ByteCount, t monotime.Time) {
+	c.mu.Lock()
+	c.lastAckTime = t
+	if c.stuckProbeLeft > 0 {
+		// ACK 恢复，链路回来了：交还正常 cwnd/pacing，速率由 AIMD 决定
+		c.stuckProbeLeft = 0
+	}
+	c.mu.Unlock()
 }
 
 func (c *adaptiveRateCC) OnCongestionEvent(n congestion.PacketNumber, lost, prior congestion.ByteCount) {
@@ -325,6 +354,38 @@ func (c *adaptiveRateCC) OnCongestionEventEx(priorInFlight congestion.ByteCount,
 	}
 	c.winStart = now
 	c.winAck, c.winLost, c.winAckByte, c.winSentByte, c.winSentPkts = 0, 0, 0, 0, 0
+}
+
+// checkStuckLocked 解卡看门狗（需持锁调用）。冻结现场：发送端仍在涓流发包但
+// ACK 长时间不回、inflight 顶死 cwnd。此时不清 pacing 桶、不放探测包，发送只能
+// 等 PTO 自然醒来（srtt 已被拉大 → PTO 越退越长，实测冻结 ~8-10s）。触发后：
+// 清 pacing 桶 + 放行 rateStuckProbePackets 个 cwnd 外探测包，每 ackTimeout 至
+// 多重置一次；ACK 一恢复（OnPacketAcked）即回到正常路径。不改 bps，误触发代价
+// 仅几个探测包，速率回收交给既有 AIMD。
+func (c *adaptiveRateCC) checkStuckLocked(sentTime monotime.Time) {
+	if c.stuckProbeLeft > 0 {
+		return
+	}
+	if c.lastAckTime.IsZero() || c.lastInFlight.Load() <= int64(c.maxDatagramSize) {
+		return
+	}
+	if sentTime.Sub(c.lastAckTime) <= rateStuckAckTimeout {
+		return
+	}
+	if !c.stuckResetAt.IsZero() && sentTime.Sub(c.stuckResetAt) < rateStuckAckTimeout {
+		return
+	}
+	c.stuckProbeLeft = rateStuckProbePackets
+	c.stuckResetAt = sentTime
+	c.lastSentTime = monotime.Time(0) // 清 pacing 桶，允许立即发探测
+	if os.Getenv("XU_AUTO_DEBUG") != "" {
+		var srtt time.Duration
+		if c.rtt != nil {
+			srtt = c.rtt.SmoothedRTT()
+		}
+		log.Printf("xu rate[unstuck]: no ack >%v inflight=%d cwnd=%d srtt=%v, reset pacer, %d probe packets",
+			rateStuckAckTimeout, c.lastInFlight.Load(), c.windowLocked(), srtt.Round(time.Millisecond), rateStuckProbePackets)
+	}
 }
 
 func (c *adaptiveRateCC) OnPacketNeutered(pn congestion.PacketNumber)        {}
