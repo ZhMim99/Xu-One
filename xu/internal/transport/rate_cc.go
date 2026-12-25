@@ -79,14 +79,14 @@ func (c *rateCC) OnAppLimited(bytesInFlight congestion.ByteCount)    { c.inner.O
 // ---------------------------------------------------------------------------
 
 const (
-	rateAdaptInitBps    = 16 << 20 // 起步 16MB/s = 128Mbps（原 8：YouTube 起播/新连接爬坡 ~2s 吃亏，加倍缩短到位时间）
+	rateAdaptInitBps    = 8 << 20  // 起步 8MB/s = 64Mbps
 	rateAdaptMinBps     = 1 << 20  // 下限 1MB/s
-	rateAdaptMaxBps     = 36 << 20 // 探测上限 36MB/s=288Mbps（对齐 TCP brutal 300Mbps；原 30=240Mbps 是 UDP 体感慢于 TCP 的主因。持续 ≥30MB/s 仍会触发 AWS ENA 额度墙，由解卡看门狗兜底）
+	rateAdaptMaxBps     = 30 << 20 // 探测上限 30MB/s（实测：pps 26800 左右起会触发线路 UDP 限速；MTU 1400 后同吞吐 pps 降到 ~22000）
 	rateAdaptInterval   = 250 * time.Millisecond
 	rateAdaptMinSample  = 40   // 每窗口至少这么多 ack+lost 包才判定
 	rateAdaptHiLoss     = 0.06 // 丢包超过 6% 判拥塞
 	rateAdaptLoLoss     = 0.015
-	rateAdaptUp         = 1.25 // 无拥塞时 ×1.25/250ms（原 1.15：~2s 才爬到顶，配合 16MB/s 起步 ~1s 到位）
+	rateAdaptUp         = 1.15 // 无拥塞时 ×1.15/250ms（约 1.5s 从 12 爬到 26）
 	rateAdaptDown       = 0.85
 	rateAdaptMaxCuts    = 4    // 连续降速最多这么多次：超过说明是线路中断而非拥塞，不再往地板砍
 	rateAdaptBusyFrac   = 0.80 // 窗口内实际发送 >= bps×该比例才算"饱和窗口"
